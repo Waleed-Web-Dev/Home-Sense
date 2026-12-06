@@ -21,7 +21,7 @@ class ApiClient {
       return 'http://127.0.0.1:8000';
     }
     // Replace with your laptop's IPv4 address from ipconfig:
-    return 'http://10.202.26.84:8000';
+    return 'http://10.202.48.91:8000';
   }
 
   ApiClient._internal() {
@@ -271,7 +271,7 @@ class ApiClient {
   /// POST /users/fcm-token
   Future<void> registerFcmToken(String fcmToken) async {
     await dio.post(
-      '/users/fcm-token',
+      'auth/users/fcm-token',
       data: {'fcm_token': fcmToken},
       options: await _authHeaders(),
     );

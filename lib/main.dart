@@ -84,6 +84,7 @@ class FloraTwinApp extends StatelessWidget {
     ).apply(bodyColor: C.ink, displayColor: C.ink);
 
     return MaterialApp(
+      navigatorKey: rootNavigatorKey,
       title: 'FloraTwin',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
@@ -758,6 +759,16 @@ class _AuthScreenState extends State<AuthScreen> {
         fullName: _register ? _name.text.trim() : '',
       );
 
+      if(token.isNotEmpty){
+        await NotificationService.instance.syncTokenAfterLogin();
+
+        final plants = await ApiClient().fetchMyPlants();
+        for(final p in plants){
+          PlantScheduleData pmap = PlantScheduleData.fromJson(p);
+          await NotificationService.instance.schedulePlantFallbackAlarms(pmap);
+        }
+      }
+
       if (mounted) {
         widget.app.signIn(_email.text.trim());
       }
@@ -771,6 +782,7 @@ class _AuthScreenState extends State<AuthScreen> {
           ),
         );
       }
+
     } finally {
       if (mounted) setState(() => _busy = false);
     }
