@@ -21,9 +21,8 @@ import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:homesense/services/apiClient.dart';
 import 'package:homesense/services/notification_service.dart';
+import 'package:homesense/services/telemetry_service.dart';
 import 'package:image/image.dart' as img_lib;
-
-import 'dart:io';
 import 'package:image_picker/image_picker.dart';
 
 
@@ -257,7 +256,8 @@ class Plant {
 }
 
 class CareTask {
-  final String id, plantId, plantName, action, amount, why, nextAfter;
+  final String id, plantId, plantName, action, amount, nextAfter, category;
+  String why;
   final IconData icon;
   bool done;
   CareTask({
@@ -269,8 +269,12 @@ class CareTask {
     required this.why,
     required this.nextAfter,
     required this.icon,
+    this.category = 'watering',
     this.done = false,
   });
+
+  String get weatherAdjustedRationale => why;
+  set weatherAdjustedRationale(String value) => why = value;
 }
 
 class RelocationAlert {
@@ -327,19 +331,289 @@ class Diagnosis {
 class AppState extends ChangeNotifier {
   bool signedIn = false, locationGranted = false, onboarded = false;
   String email = '';
-  double lat = 33.6844, lon = 73.0479; // TODO: replace with real GPS
+  double? latitude;
+  double? longitude;
+  bool isSyncingTelemetry = false;
+  bool locationFromCache = false;
+  String? telemetryError;
+  WeatherTelemetry? liveWeather;
+
+  // Hardware ambient photodiode Lux sensor state
+  StreamSubscription<int>? _luxSubscription;
+  int? liveAmbientLux;
+  bool hasHardwareLuxSensor = false;
+  bool _luxSensorInitialized = false;
+  double luxCalibrationFactor = 1.0;
+  double? lastCalibratedLux;
+
   bool hasPets = false, hasKids = false;
   bool remindWatering = true, remindSeasonal = true, remindRecovery = true;
 
-  // TODO: replace with OpenWeatherMap response
-  final weather = (temp: 14, humidity: 84, summary: 'Overcast, light rain later');
-
   bool get safetyOn => hasPets || hasKids;
-  bool get northern => lat >= 0;
+  bool get northern => (latitude ?? 0) >= 0;
+  bool get hasLiveCoordinates => latitude != null && longitude != null;
+
+  String get formattedCoordinates {
+    if (latitude == null || longitude == null) return 'Not locked yet';
+    final latDir = latitude! >= 0 ? 'N' : 'S';
+    final lonDir = longitude! >= 0 ? 'E' : 'W';
+    return '${latitude!.abs().toStringAsFixed(4)}° $latDir, '
+        '${longitude!.abs().toStringAsFixed(4)}° $lonDir';
+  }
 
   // 1. Constructor runs automatically when AppState is created at app startup
   AppState() {
     loadUserPlants();
+    _hydrateCachedTelemetry();
+  }
+
+  Future<void> _hydrateCachedTelemetry() async {
+    final cached = await TelemetryService.instance.getCachedPosition();
+    final luxCal = await TelemetryService.instance.loadLuxCalibration();
+    luxCalibrationFactor = luxCal.factor;
+    lastCalibratedLux = luxCal.lastLux;
+
+    if (cached != null) {
+      latitude = cached.latitude;
+      longitude = cached.longitude;
+      locationFromCache = true;
+      locationGranted = true;
+    }
+    notifyListeners();
+  }
+
+  /// Synchronizes live GPS coordinates (with SharedPreferences cache fallback)
+  /// and fetches OpenWeatherMap telemetry to dynamically recalculate care
+  /// task rationales and microclimate relocation alerts.
+  Future<bool> syncLiveLocationAndWeather() async {
+    if (isSyncingTelemetry) return hasLiveCoordinates;
+    isSyncingTelemetry = true;
+    telemetryError = null;
+    notifyListeners();
+
+    try {
+      final coords = await TelemetryService.instance.fetchLivePosition();
+      if (coords == null) {
+        locationGranted = false;
+        telemetryError = 'Location permission denied or GPS unavailable.';
+        return false;
+      }
+
+      latitude = coords.latitude;
+      longitude = coords.longitude;
+      locationFromCache = coords.fromCache;
+      locationGranted = true;
+
+      final weather = await TelemetryService.instance.fetchLiveWeather(
+        lat: coords.latitude,
+        lon: coords.longitude,
+      );
+
+      if (weather != null) {
+        liveWeather = weather;
+        _updateCareTasksAndAlertsFromWeather(weather);
+      } else {
+        telemetryError = TelemetryService.instance.hasConfiguredWeatherApiKey
+            ? 'GPS locked, but weather service could not be reached.'
+            : 'GPS locked. Provide OWM_API_KEY via --dart-define for live weather.';
+      }
+      return true;
+    } catch (e) {
+      debugPrint('AppState.syncLiveLocationAndWeather error: $e');
+      telemetryError = 'Could not sync telemetry right now.';
+      return false;
+    } finally {
+      isSyncingTelemetry = false;
+      notifyListeners();
+    }
+  }
+
+  void _updateCareTasksAndAlertsFromWeather(WeatherTelemetry weather) {
+    for (final task in tasks) {
+      switch (task.category) {
+        case 'nutrition':
+          task.weatherAdjustedRationale = weather.buildCareRationale(
+            isNutrition: true,
+          );
+          break;
+        case 'recovery':
+          task.weatherAdjustedRationale = weather.buildCareRationale(
+            isRecovery: true,
+          );
+          break;
+        default:
+          task.weatherAdjustedRationale = weather.buildCareRationale();
+          break;
+      }
+    }
+
+    final updatedAlerts = <RelocationAlert>[];
+    if (weather.tempCelsius <= 10.0) {
+      updatedAlerts.add(
+        RelocationAlert(
+          'Window plants',
+          '${weather.cityName} is ${weather.tempCelsius.round()}°C—glass surfaces may chill sensitive foliage tonight.',
+          'Pull tropical plants 30 cm back from exterior glass.',
+          true,
+        ),
+      );
+    }
+    if (weather.photoperiodHours < 10.5 || weather.cloudCoverPercent >= 75) {
+      updatedAlerts.add(
+        RelocationAlert(
+          'High-light specimens',
+          'Solar photoperiod in ${weather.cityName} is ${weather.formattedPhotoperiod} with '
+              '${weather.cloudCoverPercent}% cloud cover (sky transmittance '
+              '${(weather.skyTransmittance * 100).round()}%).',
+          'Shift sun-loving plants closer to your brightest south/east window.',
+          false,
+        ),
+      );
+    }
+    if (weather.tempCelsius >= 29.0 && weather.cloudCoverPercent <= 30) {
+      updatedAlerts.add(
+        RelocationAlert(
+          'Direct-sun foliage',
+          'Clear skies and ${weather.tempCelsius.round()}°C in ${weather.cityName} increase midday leaf scorch risk.',
+          'Diffuse harsh afternoon rays with a sheer curtain or step back 50 cm.',
+          false,
+        ),
+      );
+    }
+    if (updatedAlerts.isEmpty) {
+      updatedAlerts.add(
+        RelocationAlert(
+          'Room microclimate',
+          '${weather.cityName} is ${weather.tempCelsius.round()}°C with '
+              '${weather.humidityPercent}% humidity and ${weather.formattedPhotoperiod} daylight.',
+          'Current window placements are well balanced for today\'s solar angle.',
+          false,
+        ),
+      );
+    }
+    alerts = updatedAlerts;
+  }
+
+  /// Subscribes to the Android hardware ambient photodiode stream when present.
+  Future<void> initHardwareLuxSensor() async {
+    if (_luxSensorInitialized) return;
+    _luxSensorInitialized = true;
+
+    hasHardwareLuxSensor =
+        await TelemetryService.instance.hasAmbientLightSensor();
+    if (hasHardwareLuxSensor) {
+      await _luxSubscription?.cancel();
+      _luxSubscription = TelemetryService.instance.ambientLuxStream().listen(
+        (int lux) {
+          if (liveAmbientLux != lux) {
+            liveAmbientLux = lux;
+            notifyListeners();
+          }
+        },
+        onError: (Object error) {
+          debugPrint('AppState ambient Lux stream error: $error');
+          hasHardwareLuxSensor = false;
+          notifyListeners();
+        },
+      );
+    }
+    notifyListeners();
+  }
+
+  /// Calibrates indoor DLI modeling against either a live photodiode reading
+  /// or manual Lux estimate.
+  void calibrateLuxSensor(double measuredLux, {double referenceLux = 1000.0}) {
+    final safeLux = measuredLux.clamp(10.0, 100000.0).toDouble();
+    luxCalibrationFactor =
+        (referenceLux / safeLux).clamp(0.25, 4.0).toDouble();
+    lastCalibratedLux = safeLux;
+    TelemetryService.instance.saveLuxCalibration(
+      factor: luxCalibrationFactor,
+      measuredLux: safeLux,
+    );
+    notifyListeners();
+  }
+
+  /// Current real-time normalized solar elevation factor `[0.0, 1.0]`.
+  double currentSolarElevationFactor({double? hourOfDay, DateTime? date}) {
+    final lat = latitude;
+    if (lat == null) return 0.0;
+    final now = date ?? DateTime.now();
+    final hour = hourOfDay ?? (now.hour + now.minute / 60.0);
+    return TelemetryService.instance.computeSolarElevationFactor(
+      latitude: lat,
+      hourOfDay: hour,
+      date: now,
+    );
+  }
+
+  /// Calculates simulated Daily Light Integral (mol/m²/day) at room grid cell
+  /// `(x, y)` where `y == 0` is nearest the window, incorporating live latitude
+  /// solar declination, real-time cloud cover sky transmittance, and Lux sensor
+  /// calibration.
+  double calculateSimulatedDLI(
+    int x,
+    int y, {
+    int gridCols = 6,
+    int gridRows = 4,
+    double? hourOfDay,
+    DateTime? date,
+  }) {
+    final targetDate = date ?? DateTime.now();
+    final skyTransmittance = liveWeather?.skyTransmittance ?? 1.0;
+
+    // Spatial attenuation from window (y = 0) into interior room depth
+    final normalizedDepth =
+        gridRows > 1 ? (y / (gridRows - 1)).clamp(0.0, 1.0).toDouble() : 0.0;
+    final centerX = (gridCols - 1) / 2.0;
+    final lateralOffset = centerX > 0
+        ? ((x - centerX).abs() / centerX).clamp(0.0, 1.0).toDouble()
+        : 0.0;
+    final depthAttenuation = math.exp(-1.55 * normalizedDepth);
+    final lateralAttenuation = 1.0 - (0.28 * lateralOffset);
+
+    // Integrate solar elevation across daylight hours (06:00–19:00) or use
+    // instantaneous hour when specified.
+    double integratedSolarFactor = 0.0;
+    final lat = latitude;
+    if (hourOfDay != null) {
+      final instantElevation = lat != null
+          ? TelemetryService.instance.computeSolarElevationFactor(
+              latitude: lat,
+              hourOfDay: hourOfDay,
+              date: targetDate,
+            )
+          : math.sin(
+              ((hourOfDay - 6.0) / 12.0 * math.pi)
+                  .clamp(0.0, math.pi)
+                  .toDouble(),
+            );
+      integratedSolarFactor = instantElevation * 6.5;
+    } else {
+      for (int h = 6; h <= 19; h++) {
+        final elev = lat != null
+            ? TelemetryService.instance.computeSolarElevationFactor(
+                latitude: lat,
+                hourOfDay: h.toDouble(),
+                date: targetDate,
+              )
+            : math.sin(
+                ((h - 6.0) / 12.0 * math.pi).clamp(0.0, math.pi).toDouble(),
+              );
+        integratedSolarFactor += elev;
+      }
+    }
+
+    // Typical clear-sky indoor window peak DLI scale (~26 mol/m²/day at sill)
+    final calibrationScale = luxCalibrationFactor.clamp(0.5, 2.0).toDouble();
+    final rawDli = (integratedSolarFactor / 6.5) *
+        24.0 *
+        skyTransmittance *
+        depthAttenuation *
+        lateralAttenuation *
+        calibrationScale;
+
+    return rawDli.clamp(0.0, 45.0).toDouble();
   }
 
   // 2. Public method so you can ALSO call `appState.loadUserPlants()` right after login!
@@ -404,29 +678,47 @@ class AppState extends ChangeNotifier {
 
   late final List<CareTask> tasks = [
     CareTask(
-      id: 't1', plantId: 'p1', plantName: 'Monty', action: 'Water', amount: '450 ml',
+      id: 't1',
+      plantId: 'p1',
+      plantName: 'Monty',
+      action: 'Water',
+      amount: '450 ml',
       icon: Icons.water_drop_rounded,
-      why: 'Pushed back 2 days. Humidity is 84% and it is overcast, so soil is drying about 38% slower.',
-      nextAfter: 'Next watering in about 9 days',
+      category: 'watering',
+      why: 'Sync your location to adjust watering cadence from live local humidity and cloud cover.',
+      nextAfter: 'Next watering scheduled from live forecast',
     ),
     CareTask(
-      id: 't2', plantId: 'p2', plantName: 'Orbi', action: 'Neem oil wipe + refill humidifier',
-      amount: 'Day 4 of 7', icon: Icons.healing_rounded,
-      why: 'Indoor heating dropped room humidity by 14% overnight, which the plant is reacting to.',
+      id: 't2',
+      plantId: 'p2',
+      plantName: 'Orbi',
+      action: 'Neem oil wipe + refill humidifier',
+      amount: 'Day 4 of 7',
+      icon: Icons.healing_rounded,
+      category: 'recovery',
+      why: 'Sync your location to calibrate indoor VPD and recovery humidity guidance.',
       nextAfter: 'Next treatment tomorrow',
     ),
     CareTask(
-      id: 't3', plantId: 'p3', plantName: 'Fig', action: 'Feed 3-1-2 liquid fertiliser',
-      amount: 'Half strength', icon: Icons.spa_rounded,
-      why: 'Dose halved because daylight is down to 10 h 14 m and growth is slowing.',
+      id: 't3',
+      plantId: 'p3',
+      plantName: 'Fig',
+      action: 'Feed 3-1-2 liquid fertiliser',
+      amount: 'Half strength',
+      icon: Icons.spa_rounded,
+      category: 'nutrition',
+      why: 'Sync your location to scale nutrient dose from your live solar photoperiod.',
       nextAfter: 'Next feeding in about 5 weeks',
     ),
   ];
 
-  final List<RelocationAlert> alerts = const [
-    RelocationAlert('Fig', 'Winter sun sits lower, so the hallway shelf now gets under 2 hours of light.',
-        'Move next to the south window.', false),
-    RelocationAlert('Monty', 'Window glass may drop to 4°C tonight.', 'Pull it 30 cm back from the glass.', true),
+  List<RelocationAlert> alerts = [
+    const RelocationAlert(
+      'Location sync pending',
+      'Enable GPS and OpenWeatherMap telemetry to receive real-time solar angle and cold-draft relocation alerts.',
+      'Sync location in Today or You tab.',
+      false,
+    ),
   ];
 
   void signIn(String e) {
@@ -466,7 +758,10 @@ class AppState extends ChangeNotifier {
   /// Closed loop: log the task, then the engine reschedules from the forecast.
   String completeTask(CareTask t) {
     t.done = true;
-    plants.firstWhere((p) => p.id == t.plantId).history.insert(0, 'Today: ${t.action} (${t.amount})');
+    final idx = plants.indexWhere((p) => p.id == t.plantId);
+    if (idx != -1) {
+      plants[idx].history.insert(0, 'Today: ${t.action} (${t.amount})');
+    }
     notifyListeners();
     return t.nextAfter;
   }
@@ -491,6 +786,12 @@ class AppState extends ChangeNotifier {
     p.health = d.healthy ? HealthState.thriving : HealthState.recovering;
     if (!d.healthy) p.history.insert(0, 'Today: ${d.condition} detected');
     notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _luxSubscription?.cancel();
+    super.dispose();
   }
 }
 
@@ -707,6 +1008,12 @@ class Root extends StatefulWidget {
 
 class _RootState extends State<Root> {
   final app = AppState();
+
+  @override
+  void dispose() {
+    app.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
@@ -941,14 +1248,135 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
       _Step(
         icon: Icons.wb_sunny_rounded,
         title: 'Share your location',
-        body: 'We use it for local weather and the sun\'s seasonal path, so watering and placement advice matches your home.',
-        child: FilledButton.icon(
-          onPressed: () {
-            app.grantLocation();
-            setState(() => step = 1);
+        body: 'We use live GPS coordinates for local weather and the sun\'s seasonal path, so watering and placement advice matches your home.',
+        child: ListenableBuilder(
+          listenable: app,
+          builder: (_, __) {
+            final weather = app.liveWeather;
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (app.hasLiveCoordinates) ...[
+                  SoftCard(
+                    color: Colors.white,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            const Icon(Icons.gps_fixed_rounded, color: C.moss, size: 20),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                app.locationFromCache
+                                    ? 'Cached GPS coordinates restored'
+                                    : 'Live GPS coordinates locked',
+                                style: const TextStyle(fontWeight: FontWeight.w800),
+                              ),
+                            ),
+                            Pill(
+                              app.locationFromCache ? 'Cached' : 'Live',
+                              app.locationFromCache ? C.amber : C.moss,
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          app.formattedCoordinates,
+                          style: const TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
+                            color: C.fern,
+                          ),
+                        ),
+                        if (weather != null) ...[
+                          const SizedBox(height: 6),
+                          Text(
+                            '${weather.cityName} · ${weather.tempCelsius.round()}°C · '
+                            '${weather.humidityPercent}% Humidity · Photoperiod ${weather.formattedPhotoperiod}',
+                            style: const TextStyle(color: C.muted, fontSize: 13),
+                          ),
+                        ] else if (app.telemetryError != null) ...[
+                          const SizedBox(height: 6),
+                          Text(
+                            app.telemetryError!,
+                            style: const TextStyle(color: C.amber, fontSize: 12.5),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  FilledButton(
+                    onPressed: app.isSyncingTelemetry ? null : () => setState(() => step = 1),
+                    child: const Text('Continue'),
+                  ),
+                  const SizedBox(height: 10),
+                  OutlinedButton.icon(
+                    onPressed: app.isSyncingTelemetry
+                        ? null
+                        : () => app.syncLiveLocationAndWeather(),
+                    icon: app.isSyncingTelemetry
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.refresh_rounded),
+                    label: Text(
+                      app.isSyncingTelemetry ? 'Syncing telemetry...' : 'Refresh GPS & weather',
+                    ),
+                  ),
+                ] else ...[
+                  if (app.telemetryError != null) ...[
+                    SoftCard(
+                      color: C.amber.withValues(alpha: 0.14),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.info_outline_rounded, color: C.amber),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              app.telemetryError!,
+                              style: const TextStyle(fontSize: 13),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                  ],
+                  FilledButton.icon(
+                    onPressed: app.isSyncingTelemetry
+                        ? null
+                        : () => app.syncLiveLocationAndWeather(),
+                    icon: app.isSyncingTelemetry
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2.2,
+                              color: Colors.white,
+                            ),
+                          )
+                        : const Icon(Icons.my_location),
+                    label: Text(
+                      app.isSyncingTelemetry
+                          ? 'Syncing GPS & weather...'
+                          : 'Allow location',
+                    ),
+                  ),
+                  if (app.telemetryError != null) ...[
+                    const SizedBox(height: 10),
+                    OutlinedButton(
+                      onPressed: () => setState(() => step = 1),
+                      child: const Text('Continue without GPS'),
+                    ),
+                  ],
+                ],
+              ],
+            );
           },
-          icon: const Icon(Icons.my_location),
-          label: const Text('Allow location'),
         ),
       ),
       _Step(
@@ -1121,19 +1549,122 @@ class TodayTab extends StatelessWidget {
             const SizedBox(height: 16),
             SoftCard(
               color: C.fern,
-              child: Row(children: [
-                const Icon(Icons.cloud_rounded, color: C.sprout, size: 34),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                    Text('${app.weather.temp}°C · ${app.weather.humidity}% humidity',
-                        style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w800, fontSize: 16)),
-                    const SizedBox(height: 2),
-                    Text('${app.weather.summary}. Watering times are adjusted for this.',
-                        style: TextStyle(color: Colors.white.withValues(alpha: 0.75), fontSize: 13)),
-                  ]),
-                ),
-              ]),
+              onTap: app.isSyncingTelemetry ? null : app.syncLiveLocationAndWeather,
+              child: Builder(
+                builder: (_) {
+                  final weather = app.liveWeather;
+                  if (app.isSyncingTelemetry) {
+                    return Row(children: [
+                      const SizedBox(
+                        width: 28,
+                        height: 28,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2.5,
+                          color: C.sprout,
+                        ),
+                      ),
+                      const SizedBox(width: 14),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              'Syncing live telemetry...',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w800,
+                                fontSize: 16,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              'Fetching GPS coordinates, humidity, cloud cover & photoperiod.',
+                              style: TextStyle(
+                                color: Colors.white.withValues(alpha: 0.78),
+                                fontSize: 13,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ]);
+                  }
+
+                  if (weather == null) {
+                    return Row(children: [
+                      const Icon(Icons.cloud_sync_rounded, color: C.sprout, size: 32),
+                      const SizedBox(width: 14),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              app.hasLiveCoordinates
+                                  ? 'GPS locked · Weather awaiting sync'
+                                  : 'Tap to sync live local weather',
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w800,
+                                fontSize: 15.5,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              app.telemetryError ??
+                                  'Connects OpenWeatherMap humidity, clouds & solar photoperiod.',
+                              style: TextStyle(
+                                color: Colors.white.withValues(alpha: 0.78),
+                                fontSize: 13,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const Icon(Icons.refresh_rounded, color: C.sprout),
+                    ]);
+                  }
+
+                  return Row(children: [
+                    const Icon(Icons.cloud_rounded, color: C.sprout, size: 34),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '${weather.cityName} · ${weather.tempCelsius.round()}°C',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w800,
+                              fontSize: 16,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '${weather.humidityPercent}% Humidity • ${weather.conditionSummary} • '
+                            'Solar Photoperiod: ${weather.formattedPhotoperiod}',
+                            style: TextStyle(
+                              color: Colors.white.withValues(alpha: 0.88),
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            'Cloud cover ${weather.cloudCoverPercent}% · '
+                            'Sky transmittance ${(weather.skyTransmittance * 100).round()}% · Tap to refresh',
+                            style: TextStyle(
+                              color: Colors.white.withValues(alpha: 0.7),
+                              fontSize: 12,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const Icon(Icons.refresh_rounded, color: C.sprout, size: 20),
+                  ]);
+                },
+              ),
             ),
             if (due.isNotEmpty) ...[
               const Title2('Photo check-ins due'),
@@ -1379,127 +1910,426 @@ class PlantDetail extends StatelessWidget {
 }
 
 // ============================================================================
-// LIGHT & PLACEMENT TAB (Phase 1: seasonal guidance, no floor grid)
+// LIGHT & PLACEMENT TAB (Live Solar Elevation + DLI Heatmap)
 // ============================================================================
 class PlacementTab extends StatelessWidget {
   final AppState app;
   const PlacementTab({super.key, required this.app});
 
+  Color _dliTileColor(double dli) {
+    if (dli >= 14.0) return C.amber.withValues(alpha: 0.85);
+    if (dli >= 8.0) return C.sprout.withValues(alpha: 0.85);
+    if (dli >= 4.0) return C.moss.withValues(alpha: 0.45);
+    return C.sage;
+  }
+
   @override
   Widget build(BuildContext context) {
     final t = Theme.of(context).textTheme;
-    final m = DateTime.now().month;
-    final winter = app.northern ? (m == 11 || m == 12 || m == 1 || m == 2) : (m >= 5 && m <= 8);
-    return SafeArea(
-      child: ListView(padding: const EdgeInsets.fromLTRB(20, 16, 20, 24), children: [
-        Text('Light & placement', style: t.headlineMedium),
-        const SizedBox(height: 14),
-        SoftCard(
-          color: C.sage,
-          child: Row(children: [
-            Icon(winter ? Icons.wb_twilight_rounded : Icons.wb_sunny_rounded, color: C.fern, size: 32),
-            const SizedBox(width: 14),
-            Expanded(child: Text(
-              winter
-                  ? 'The sun is low and days are short. Move light-hungry plants closer to windows and pull sensitive ones back from cold glass.'
-                  : 'The sun is high. Keep plants a little back from south and west windows to avoid leaf scorch.',
-              style: const TextStyle(height: 1.35),
-            )),
-          ]),
-        ),
-        if (app.remindSeasonal) ...[
-          const Title2('Suggested moves'),
-          ...app.alerts.map((a) => Padding(
-            padding: const EdgeInsets.only(bottom: 10),
-            child: SoftCard(
-              child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                CircleAvatar(
-                  backgroundColor: (a.severe ? C.clay : C.amber).withValues(alpha: 0.14),
-                  child: Icon(a.severe ? Icons.ac_unit_rounded : Icons.wb_twilight_rounded, color: a.severe ? C.clay : C.amber),
-                ),
-                const SizedBox(width: 12),
-                Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Text(a.plantName, style: const TextStyle(fontWeight: FontWeight.w800)),
-                  const SizedBox(height: 2),
-                  Text(a.reason, style: const TextStyle(color: C.muted, fontSize: 13.5)),
-                  const SizedBox(height: 6),
-                  Text(a.action, style: const TextStyle(fontWeight: FontWeight.w700, color: C.fern)),
-                ])),
-              ]),
-            ),
-          )),
-        ],
-        const Title2('Where each plant is happiest'),
-        ...app.plants.map((p) {
-          final blocked = app.safetyOn && p.species.toxic;
-          return Padding(
-            padding: const EdgeInsets.only(bottom: 10),
-            child: SoftCard(
-              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Row(children: [
-                  Text(p.nickname, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
-                  const Spacer(),
-                  Text('Now: ${p.spot}', style: const TextStyle(color: C.muted, fontSize: 13)),
+    return ListenableBuilder(
+      listenable: app,
+      builder: (_, __) {
+        final m = DateTime.now().month;
+        final winter = app.northern
+            ? (m == 11 || m == 12 || m == 1 || m == 2)
+            : (m >= 5 && m <= 8);
+        final weather = app.liveWeather;
+        final skyPct = ((weather?.skyTransmittance ?? 1.0) * 100).round();
+        final solarNow = app.currentSolarElevationFactor();
+
+        return SafeArea(
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+            children: [
+              Text('Light & placement', style: t.headlineMedium),
+              const SizedBox(height: 14),
+              SoftCard(
+                color: C.sage,
+                child: Row(children: [
+                  Icon(
+                    winter ? Icons.wb_twilight_rounded : Icons.wb_sunny_rounded,
+                    color: C.fern,
+                    size: 32,
+                  ),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Text(
+                      winter
+                          ? 'The sun is low and days are short. Move light-hungry plants closer to windows and pull sensitive ones back from cold glass.'
+                          : 'The sun is high. Keep plants a little back from south and west windows to avoid leaf scorch.',
+                      style: const TextStyle(height: 1.35),
+                    ),
+                  ),
                 ]),
-                const SizedBox(height: 6),
-                Text(p.species.light),
-                if (blocked) ...[
-                  const SizedBox(height: 8),
-                  const Pill('Keep off the floor', C.amber, icon: Icons.shield_outlined),
-                ],
-              ]),
-            ),
-          );
-        }),
-      ]),
+              ),
+              const Title2('Live room DLI map'),
+              SoftCard(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            app.hasLiveCoordinates
+                                ? 'Solar model · ${app.formattedCoordinates}'
+                                : 'Solar model · Sync GPS for latitude accuracy',
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w800,
+                              fontSize: 14,
+                            ),
+                          ),
+                        ),
+                        if (!app.hasLiveCoordinates || weather == null)
+                          TextButton(
+                            onPressed: app.isSyncingTelemetry
+                                ? null
+                                : app.syncLiveLocationAndWeather,
+                            child: Text(
+                              app.isSyncingTelemetry ? 'Syncing...' : 'Sync',
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        Pill(
+                          'Sky transmittance $skyPct%',
+                          weather != null ? C.fern : C.muted,
+                          icon: Icons.cloud_outlined,
+                        ),
+                        Pill(
+                          'Solar elevation ${(solarNow * 100).round()}%',
+                          C.amber,
+                          icon: Icons.wb_sunny_outlined,
+                        ),
+                        Pill(
+                          'Lux cal ${app.luxCalibrationFactor.toStringAsFixed(2)}×',
+                          C.moss,
+                          icon: Icons.sensors_rounded,
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    const Text(
+                      'Window wall (mol/m²/day)',
+                      style: TextStyle(
+                        color: C.muted,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Column(
+                      children: List.generate(4, (y) {
+                        return Padding(
+                          padding: const EdgeInsets.only(bottom: 6),
+                          child: Row(
+                            children: List.generate(6, (x) {
+                              final dli = app.calculateSimulatedDLI(x, y);
+                              return Expanded(
+                                child: Container(
+                                  height: 36,
+                                  margin: EdgeInsets.only(right: x < 5 ? 6 : 0),
+                                  decoration: BoxDecoration(
+                                    color: _dliTileColor(dli),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  alignment: Alignment.center,
+                                  child: Text(
+                                    dli.toStringAsFixed(1),
+                                    style: const TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w800,
+                                      color: C.ink,
+                                    ),
+                                  ),
+                                ),
+                              );
+                            }),
+                          ),
+                        );
+                      }),
+                    ),
+                    const SizedBox(height: 4),
+                    const Text(
+                      'Top row: window sill · Bottom row: interior wall. Attenuated live by latitude declination & cloud cover.',
+                      style: TextStyle(color: C.muted, fontSize: 12),
+                    ),
+                  ],
+                ),
+              ),
+              if (app.remindSeasonal) ...[
+                const Title2('Suggested moves'),
+                ...app.alerts.map((a) => Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: SoftCard(
+                    child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      CircleAvatar(
+                        backgroundColor: (a.severe ? C.clay : C.amber).withValues(alpha: 0.14),
+                        child: Icon(
+                          a.severe ? Icons.ac_unit_rounded : Icons.wb_twilight_rounded,
+                          color: a.severe ? C.clay : C.amber,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                        Text(a.plantName, style: const TextStyle(fontWeight: FontWeight.w800)),
+                        const SizedBox(height: 2),
+                        Text(a.reason, style: const TextStyle(color: C.muted, fontSize: 13.5)),
+                        const SizedBox(height: 6),
+                        Text(a.action, style: const TextStyle(fontWeight: FontWeight.w700, color: C.fern)),
+                      ])),
+                    ]),
+                  ),
+                )),
+              ],
+              const Title2('Where each plant is happiest'),
+              ...app.plants.map((p) {
+                final blocked = app.safetyOn && p.species.toxic;
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: SoftCard(
+                    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      Row(children: [
+                        Text(p.nickname, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
+                        const Spacer(),
+                        Text('Now: ${p.spot}', style: const TextStyle(color: C.muted, fontSize: 13)),
+                      ]),
+                      const SizedBox(height: 6),
+                      Text(p.species.light),
+                      if (blocked) ...[
+                        const SizedBox(height: 8),
+                        const Pill('Keep off the floor', C.amber, icon: Icons.shield_outlined),
+                      ],
+                    ]),
+                  ),
+                );
+              }),
+            ],
+          ),
+        );
+      },
     );
   }
 }
 
 // ============================================================================
-// SETTINGS TAB
+// SETTINGS TAB (Hardware Photodiode Calibration + Live GPS Sync)
 // ============================================================================
-class SettingsTab extends StatelessWidget {
+class SettingsTab extends StatefulWidget {
   final AppState app;
   const SettingsTab({super.key, required this.app});
 
   @override
-  Widget build(BuildContext context) => ListenableBuilder(
-    listenable: app,
-    builder: (_, __) => SafeArea(
-      child: ListView(padding: const EdgeInsets.fromLTRB(20, 16, 20, 24), children: [
-        Text('You', style: Theme.of(context).textTheme.headlineMedium),
-        const SizedBox(height: 14),
-        SoftCard(child: Row(children: [
-          const CircleAvatar(backgroundColor: C.sage, child: Icon(Icons.person, color: C.fern)),
-          const SizedBox(width: 12),
-          Expanded(child: Text(app.email, style: const TextStyle(fontWeight: FontWeight.w700))),
-        ])),
-        const Title2('Household safety'),
-        SoftCard(padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6), child: Column(children: [
-          SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('Cats or dogs'), value: app.hasPets, onChanged: (v) => app.setSafety(pets: v)),
-          SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('Young children'), value: app.hasKids, onChanged: (v) => app.setSafety(kids: v)),
-        ])),
-        const Title2('Notifications'),
-        SoftCard(padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6), child: Column(children: [
-          SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('Watering reminders'), value: app.remindWatering,
-              onChanged: (v) => app.toggleSetting(() => app.remindWatering = v)),
-          SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('Seasonal and weather move alerts'), value: app.remindSeasonal,
-              onChanged: (v) => app.toggleSetting(() => app.remindSeasonal = v)),
-          SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('Recovery mode alerts'), value: app.remindRecovery,
-              onChanged: (v) => app.toggleSetting(() => app.remindRecovery = v)),
-        ])),
-        const Title2('Location'),
-        SoftCard(child: Row(children: [
-          Icon(app.locationGranted ? Icons.location_on : Icons.location_off, color: C.fern),
-          const SizedBox(width: 12),
-          Expanded(child: Text(app.locationGranted ? 'Using your location for weather and sun path' : 'Location is off')),
-        ])),
-        const SizedBox(height: 24),
-        OutlinedButton(onPressed: app.signOut, child: const Text('Sign out')),
-      ]),
-    ),
-  );
+  State<SettingsTab> createState() => _SettingsTabState();
+}
+
+class _SettingsTabState extends State<SettingsTab> {
+  double _manualLuxReading = 450.0;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.app.initHardwareLuxSensor();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final app = widget.app;
+    return ListenableBuilder(
+      listenable: app,
+      builder: (_, __) {
+        final hasSensor = app.hasHardwareLuxSensor;
+        final liveLux = app.liveAmbientLux;
+        final activeLux = hasSensor
+            ? (liveLux?.toDouble() ?? _manualLuxReading)
+            : _manualLuxReading;
+
+        return SafeArea(
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+            children: [
+              Text('You', style: Theme.of(context).textTheme.headlineMedium),
+              const SizedBox(height: 14),
+              SoftCard(child: Row(children: [
+                const CircleAvatar(backgroundColor: C.sage, child: Icon(Icons.person, color: C.fern)),
+                const SizedBox(width: 12),
+                Expanded(child: Text(app.email, style: const TextStyle(fontWeight: FontWeight.w700))),
+              ])),
+              const Title2('Ambient light sensor'),
+              SoftCard(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(
+                          hasSensor ? Icons.sensors_rounded : Icons.tune_rounded,
+                          color: C.fern,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            hasSensor
+                                ? 'Hardware photodiode active'
+                                : 'Manual Lux fallback',
+                            style: const TextStyle(fontWeight: FontWeight.w800),
+                          ),
+                        ),
+                        Pill(
+                          hasSensor ? 'Live sensor' : 'Fallback',
+                          hasSensor ? C.moss : C.amber,
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    if (hasSensor) ...[
+                      Text(
+                        liveLux != null
+                            ? '$liveLux lux'
+                            : 'Waiting for ambient photodiode reading...',
+                        style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                              color: C.fern,
+                            ),
+                      ),
+                      const SizedBox(height: 4),
+                      const Text(
+                        'Streaming directly from your Android ambient light sensor to calibrate room DLI estimates.',
+                        style: TextStyle(color: C.muted, fontSize: 13),
+                      ),
+                    ] else ...[
+                      Text(
+                        '${_manualLuxReading.round()} lux (manual estimate)',
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w800,
+                          fontSize: 16,
+                          color: C.fern,
+                        ),
+                      ),
+                      Slider(
+                        value: _manualLuxReading,
+                        min: 50,
+                        max: 2000,
+                        divisions: 39,
+                        label: '${_manualLuxReading.round()} lux',
+                        onChanged: (v) => setState(() => _manualLuxReading = v),
+                      ),
+                      const Text(
+                        'No hardware light sensor detected on this platform. Use the manual slider to calibrate room brightness.',
+                        style: TextStyle(color: C.muted, fontSize: 12.5),
+                      ),
+                    ],
+                    const SizedBox(height: 12),
+                    Text(
+                      'Current calibration factor: ${app.luxCalibrationFactor.toStringAsFixed(2)}×'
+                      '${app.lastCalibratedLux != null ? ' (calibrated at ${app.lastCalibratedLux!.round()} lux)' : ''}',
+                      style: const TextStyle(color: C.muted, fontSize: 12.5),
+                    ),
+                    const SizedBox(height: 12),
+                    FilledButton.icon(
+                      onPressed: (hasSensor && liveLux == null)
+                          ? null
+                          : () {
+                              app.calibrateLuxSensor(activeLux);
+                              toast(
+                                context,
+                                'Lux sensor calibrated at ${activeLux.round()} lux '
+                                '(${app.luxCalibrationFactor.toStringAsFixed(2)}×)',
+                              );
+                            },
+                      icon: const Icon(Icons.light_mode_rounded),
+                      label: const Text('Calibrate Lux sensor'),
+                    ),
+                  ],
+                ),
+              ),
+              const Title2('Household safety'),
+              SoftCard(padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6), child: Column(children: [
+                SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('Cats or dogs'), value: app.hasPets, onChanged: (v) => app.setSafety(pets: v)),
+                SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('Young children'), value: app.hasKids, onChanged: (v) => app.setSafety(kids: v)),
+              ])),
+              const Title2('Notifications'),
+              SoftCard(padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6), child: Column(children: [
+                SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('Watering reminders'), value: app.remindWatering,
+                    onChanged: (v) => app.toggleSetting(() => app.remindWatering = v)),
+                SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('Seasonal and weather move alerts'), value: app.remindSeasonal,
+                    onChanged: (v) => app.toggleSetting(() => app.remindSeasonal = v)),
+                SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('Recovery mode alerts'), value: app.remindRecovery,
+                    onChanged: (v) => app.toggleSetting(() => app.remindRecovery = v)),
+              ])),
+              const Title2('Location & weather telemetry'),
+              SoftCard(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(children: [
+                      Icon(app.hasLiveCoordinates ? Icons.location_on : Icons.location_off, color: C.fern),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              app.hasLiveCoordinates
+                                  ? app.formattedCoordinates
+                                  : 'Location not synced',
+                              style: const TextStyle(fontWeight: FontWeight.w700),
+                            ),
+                            Text(
+                              app.liveWeather != null
+                                  ? '${app.liveWeather!.cityName} · ${app.liveWeather!.tempCelsius.round()}°C · ${app.liveWeather!.conditionSummary}'
+                                  : (app.locationFromCache
+                                      ? 'Using cached coordinates from SharedPreferences'
+                                      : 'Sync to fetch live GPS and OpenWeatherMap data'),
+                              style: const TextStyle(color: C.muted, fontSize: 12.5),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ]),
+                    const SizedBox(height: 12),
+                    OutlinedButton.icon(
+                      onPressed: app.isSyncingTelemetry
+                          ? null
+                          : () async {
+                              final ok = await app.syncLiveLocationAndWeather();
+                              if (!context.mounted) return;
+                              toast(
+                                context,
+                                ok
+                                    ? 'Telemetry synced (${app.formattedCoordinates})'
+                                    : (app.telemetryError ?? 'Could not sync GPS'),
+                                error: !ok,
+                              );
+                            },
+                      icon: app.isSyncingTelemetry
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.my_location_rounded),
+                      label: Text(
+                        app.isSyncingTelemetry
+                            ? 'Syncing GPS & weather...'
+                            : 'Sync live GPS & weather',
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 24),
+              OutlinedButton(onPressed: app.signOut, child: const Text('Sign out')),
+            ],
+          ),
+        );
+      },
+    );
+  }
 }
 
 // ============================================================================

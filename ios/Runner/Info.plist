@@ -67,12 +67,9 @@
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 
-	<dict>
 	<key>NSLocationWhenInUseUsageDescription</key>
-    <string>HeliosTwin requires GPS coordinates to calculate solar azimuth angles (SunCalc) and fetch local humidity/weather data.</string>
-    <key>NSCameraUsageDescription</key>
-    <string>HeliosTwin uses the camera for 3D room scanning and CNN plant pathology checkups.</string>
-	</dict>
-
+	<string>HeliosTwin requires GPS coordinates to calculate solar azimuth angles (SunCalc) and fetch local humidity/weather data.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>HeliosTwin uses the camera for 3D room scanning and CNN plant pathology checkups.</string>
 </dict>
 </plist>
