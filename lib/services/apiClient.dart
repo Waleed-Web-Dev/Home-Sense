@@ -147,6 +147,22 @@ class ApiClient {
         if (city != null && city.isNotEmpty) {
           await prefs.setString('cached_city', city);
         }
+
+        final rawNotifPrefs = userMap['notification_prefs'];
+        if (rawNotifPrefs is Map) {
+          await prefs.setBool(
+            'remind_watering',
+            rawNotifPrefs['remind_watering'] != false,
+          );
+          await prefs.setBool(
+            'remind_seasonal',
+            rawNotifPrefs['remind_seasonal'] != false,
+          );
+          await prefs.setBool(
+            'remind_recovery',
+            rawNotifPrefs['remind_recovery'] != false,
+          );
+        }
       }
 
       return token;
@@ -169,16 +185,20 @@ class ApiClient {
     required String? cityName,
     required bool hasPets,
     required bool hasChildren,
+    Map<String, bool>? notificationPrefs,
   }) async {
+    final Map<String, dynamic> payload = {
+      'gps_lat': gpsLat,
+      'gps_lon': gpsLon,
+      'city_name': cityName,
+      'has_pets': hasPets,
+      'has_children': hasChildren,
+      if (notificationPrefs != null) 'notification_prefs': notificationPrefs,
+    };
+
     final Response response = await dio.patch(
       '/auth/onboarding',
-      data: {
-        'gps_lat': gpsLat,
-        'gps_lon': gpsLon,
-        'city_name': cityName,
-        'has_pets': hasPets,
-        'has_children': hasChildren,
-      },
+      data: payload,
       options: await _authHeaders(),
     );
 
@@ -190,6 +210,26 @@ class ApiClient {
     if (gpsLat != null) await prefs.setDouble('cached_lat', gpsLat);
     if (gpsLon != null) await prefs.setDouble('cached_lon', gpsLon);
     if (cityName != null) await prefs.setString('cached_city', cityName);
+    if (notificationPrefs != null) {
+      if (notificationPrefs.containsKey('remind_watering')) {
+        await prefs.setBool(
+          'remind_watering',
+          notificationPrefs['remind_watering']!,
+        );
+      }
+      if (notificationPrefs.containsKey('remind_seasonal')) {
+        await prefs.setBool(
+          'remind_seasonal',
+          notificationPrefs['remind_seasonal']!,
+        );
+      }
+      if (notificationPrefs.containsKey('remind_recovery')) {
+        await prefs.setBool(
+          'remind_recovery',
+          notificationPrefs['remind_recovery']!,
+        );
+      }
+    }
 
     return Map<String, dynamic>.from(response.data);
   }
@@ -364,9 +404,12 @@ class ApiClient {
   /// POST /plants/{plant_id}/complete-task
   Future<PlantScheduleData> completeCareTask({
     required String plantId,
-    required String actionType, // 'WATER' | 'NUTRITION'
+    required String actionType, // 'WATER' | 'NUTRITION' | 'RELOCATE'
     String? notes,
   }) async {
+    if (!isValidMongoId(plantId)) {
+      throw ArgumentError('Invalid 24-char MongoDB plant_id: $plantId');
+    }
     final Response response = await dio.post(
       '/plants/$plantId/complete-task',
       data: {
@@ -390,6 +433,7 @@ class PlantScheduleData {
   final DateTime? nextNutritionDate;
   final DateTime? nextCheckupDate;
   final List<dynamic> historyLogs;
+  final Map<String, dynamic> rawJson;
 
   PlantScheduleData({
     required this.plantId,
@@ -399,6 +443,7 @@ class PlantScheduleData {
     this.nextNutritionDate,
     this.nextCheckupDate,
     this.historyLogs = const [],
+    this.rawJson = const {},
   });
 
   factory PlantScheduleData.fromJson(Map<String, dynamic> json) {
@@ -406,13 +451,14 @@ class PlantScheduleData {
         val is String && val.isNotEmpty ? DateTime.tryParse(val)?.toLocal() : null;
 
     return PlantScheduleData(
-      plantId: (json['plant_id'] ?? json['_id'] ?? '').toString(),
-      name: (json['common_name'] ?? json['name'] ?? 'Unknown Plant').toString(),
+      plantId: (json['plant_id'] ?? json['_id'] ?? json['id'] ?? '').toString(),
+      name: (json['nickname'] ?? json['common_name'] ?? json['name'] ?? 'Unknown Plant').toString(),
       healthStatus: (json['health_status'] ?? 'Thriving').toString(),
       nextWaterDate: parseIso(json['next_water_date']),
       nextNutritionDate: parseIso(json['next_nutrition_date']),
       nextCheckupDate: parseIso(json['next_checkup_date']),
       historyLogs: (json['history_logs'] as List<dynamic>?) ?? const [],
+      rawJson: Map<String, dynamic>.from(json),
     );
   }
 }

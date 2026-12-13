@@ -27,7 +27,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 
-Future<void> main() async{
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Firebase.initializeApp();
   FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
@@ -37,9 +37,15 @@ Future<void> main() async{
   );
 
   await globalAppState.hydrateFromStorage();
+  if (globalAppState.signedIn) {
+    await globalAppState.loadUserPlants();
+  }
 
   runApp(const FloraTwinApp());
 
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    NotificationService.instance.consumePendingInitialDeepLink();
+  });
 }
 
 // ============================================================================
@@ -260,6 +266,7 @@ class Plant {
 
 class CareTask {
   final String id, plantId, plantName, action, amount, nextAfter, category;
+  final String? targetRoom;
   String why;
   final IconData icon;
   bool done;
@@ -273,6 +280,7 @@ class CareTask {
     required this.nextAfter,
     required this.icon,
     this.category = 'watering',
+    this.targetRoom,
     this.done = false,
   });
 
@@ -364,11 +372,15 @@ class AppState extends ChangeNotifier {
         '${longitude!.abs().toStringAsFixed(4)}° $lonDir';
   }
 
-  // 1. Constructor runs automatically when AppState is created at app startup
-  AppState() {
-    loadUserPlants();
-    _hydrateCachedTelemetry();
-  }
+  final Map<String, PlantScheduleData> _plantSchedules = {};
+
+  Map<String, bool> get notificationPrefsMap => {
+    'remind_watering': remindWatering,
+    'remind_seasonal': remindSeasonal,
+    'remind_recovery': remindRecovery,
+  };
+
+  AppState();
 
   Future<void> _hydrateCachedTelemetry() async {
     final cached = await TelemetryService.instance.getCachedPosition();
@@ -386,9 +398,18 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> hydrateFromStorage() async {
+    await _hydrateCachedTelemetry();
+
     final prefs = await SharedPreferences.getInstance();
+    remindWatering = prefs.getBool('remind_watering') ?? true;
+    remindSeasonal = prefs.getBool('remind_seasonal') ?? true;
+    remindRecovery = prefs.getBool('remind_recovery') ?? true;
+
     final token = prefs.getString('jwt_token');
-    if (token == null || token.isEmpty) return;
+    if (token == null || token.isEmpty) {
+      notifyListeners();
+      return;
+    }
 
     signedIn = true;
     email = prefs.getString('user_email') ?? '';
@@ -405,6 +426,10 @@ class AppState extends ChangeNotifier {
     }
 
     notifyListeners();
+
+    if (onboarded && latitude != null && longitude != null) {
+      unawaited(syncLiveLocationAndWeather());
+    }
   }
 
   /// Synchronizes live GPS coordinates (with SharedPreferences cache fallback)
@@ -456,6 +481,9 @@ class AppState extends ChangeNotifier {
   void _updateCareTasksAndAlertsFromWeather(WeatherTelemetry weather) {
     for (final task in tasks) {
       switch (task.category) {
+        case 'relocation':
+          // Preserve backend weather microclimate relocation rationale
+          break;
         case 'nutrition':
           task.weatherAdjustedRationale = weather.buildCareRationale(
             isNutrition: true,
@@ -641,13 +669,11 @@ class AppState extends ChangeNotifier {
     return rawDli.clamp(0.0, 45.0).toDouble();
   }
 
-  // 2. Public method so you can ALSO call `appState.loadUserPlants()` right after login!
-  //-------------------Now printing on terminal to check the actual issue---------------
   Future<void> loadUserPlants() async {
     try {
       final plantsData = await ApiClient().fetchMyPlants();
       final parsed =
-      plantsData.map((json) => _plantFromBackendJson(json)).toList();
+          plantsData.map((json) => _plantFromBackendJson(json)).toList();
 
       plants
         ..clear()
@@ -655,20 +681,40 @@ class AppState extends ChangeNotifier {
 
       _rebuildTasksFromBackend(plantsData);
       notifyListeners();
+
+      unawaited(_rescheduleLocalAlarmsForAllPlants());
     } catch (e, stack) {
       debugPrint('❌ [LOAD PLANTS CRASH] $e');
       debugPrint('$stack');
     }
   }
 
+  Future<void> _rescheduleLocalAlarmsForAllPlants() async {
+    for (final schedule in _plantSchedules.values) {
+      try {
+        await NotificationService.instance.schedulePlantFallbackAlarms(
+          schedule,
+          remindWatering: remindWatering,
+          remindRecovery: remindRecovery,
+        );
+      } catch (e) {
+        debugPrint('Failed scheduling fallback alarms for ${schedule.plantId}: $e');
+      }
+    }
+  }
+
   void _rebuildTasksFromBackend(List<dynamic> rawPlants) {
     final now = DateTime.now();
     final upcomingCutoff = now.add(const Duration(hours: 24));
-    List<CareTask> liveTasks = [];
+    final List<CareTask> liveTasks = [];
+    _plantSchedules.clear();
 
     for (final raw in rawPlants) {
       final map = Map<String, dynamic>.from(raw);
       final schedule = PlantScheduleData.fromJson(map);
+      if (schedule.plantId.isNotEmpty) {
+        _plantSchedules[schedule.plantId] = schedule;
+      }
       final nickname = (map['nickname'] ?? schedule.name).toString();
 
       // 1. Watering task (due now or within next 24h)
@@ -711,41 +757,115 @@ class AppState extends ChangeNotifier {
           ),
         );
       }
+
+      // 3. Weather-triggered relocation task (pending_relocation)
+      final rawReloc = map['pending_relocation'];
+      if (rawReloc is Map) {
+        final rawTarget = rawReloc['target_room']?.toString().trim();
+        final targetRoom = (rawTarget != null && rawTarget.isNotEmpty)
+            ? rawTarget
+            : 'Bright indirect spot';
+        liveTasks.add(
+          CareTask(
+            id: '${schedule.plantId}_relocate',
+            plantId: schedule.plantId,
+            plantName: nickname,
+            action: 'Move to $targetRoom',
+            amount: 'Weather relocation',
+            icon: Icons.open_with_rounded,
+            category: 'relocation',
+            why: (rawReloc['reason'] ?? 'Weather microclimate shift detected.')
+                .toString(),
+            nextAfter: 'Moved $nickname to $targetRoom',
+            targetRoom: targetRoom,
+          ),
+        );
+      }
     }
 
     tasks = liveTasks;
   }
-  // 3. Helper to convert FastAPI UserPlant JSON into your existing `Plant(...)` model
+
+  HealthState _parseHealthState(String? raw) {
+    final s = (raw ?? '').trim().toLowerCase();
+    if (s == 'recovering') return HealthState.recovering;
+    if (s.contains('attention') || s == 'needs_attention') {
+      return HealthState.attention;
+    }
+    return HealthState.thriving;
+  }
+
+  /// Helper to convert FastAPI UserPlant JSON into the local `Plant` model.
   Plant _plantFromBackendJson(Map<String, dynamic> json) {
     final backendName = (json['common_name'] ?? '').toString().toLowerCase();
-    final backendScientific = (json['scientific_name'] ?? '').toString().toLowerCase();
+    final backendScientific =
+        (json['scientific_name'] ?? '').toString().toLowerCase();
 
-    final matchedSpecies = kSpecies.firstWhere(
+    final matchedSpecies = kSpecies.cast<Species?>().firstWhere(
           (s) =>
-      s.name.toLowerCase() == backendName ||
-          s.name.toLowerCase() == backendScientific,
-      orElse: () => kSpecies[0],
-    );
+              s!.name.toLowerCase() == backendName ||
+              s.sci.toLowerCase() == backendScientific ||
+              s.name.toLowerCase() == backendScientific,
+          orElse: () => null,
+        ) ??
+        (backendName.isNotEmpty ? Species.fromJson(json) : kSpecies[0]);
 
     final double height = ((json['height_cm'] ?? 20) as num).toDouble();
     final double potInches = ((json['pot_size_inches'] ?? 6) as num).toDouble();
+    final dynamic placement = json['placement'];
+    final String spot = (placement is Map
+            ? placement['room_name']
+            : json['current_room'])
+        ?.toString() ??
+        'Indoor';
+    final rawIssue = json['active_issue']?.toString().trim();
 
     return Plant(
-      id: (json['_id'] ?? json['id'] ?? '').toString(),
+      id: (json['plant_id'] ?? json['_id'] ?? json['id'] ?? '').toString(),
       species: matchedSpecies,
       nickname: (json['nickname'] ?? json['common_name'] ?? 'Plant').toString(),
-      health: HealthState.thriving,
+      health: _parseHealthState(json['health_status']?.toString()),
       heightCm: height,
       potCm: (potInches * 2.54),
-      spot: (json['placement']?['room_name'] ?? 'Indoor').toString(),
-      daysSinceCheckup: 0,
-      checkups: const [],
+      spot: spot,
+      daysSinceCheckup: (json['days_since_checkup'] as num?)?.toInt() ?? 0,
+      activeIssue: (rawIssue != null && rawIssue.isNotEmpty) ? rawIssue : null,
+      checkups: [],
       history: List<String>.from(
         (json['history_logs'] as List? ?? []).map(
-              (e) => e is Map ? (e['notes'] ?? '').toString() : e.toString(),
+          (e) => e is Map ? (e['notes'] ?? '').toString() : e.toString(),
         ),
       ),
     );
+  }
+
+  /// Maps a single fetched `PlantScheduleData` (e.g. from deep-link cold start)
+  /// into `Plant`, inserts or updates it in `plants`, and notifies listeners.
+  Plant upsertPlantFromSchedule(PlantScheduleData remote) {
+    if (remote.plantId.isNotEmpty) {
+      _plantSchedules[remote.plantId] = remote;
+    }
+
+    final Map<String, dynamic> payload = remote.rawJson.isNotEmpty
+        ? Map<String, dynamic>.from(remote.rawJson)
+        : <String, dynamic>{
+            'plant_id': remote.plantId,
+            'nickname': remote.name,
+            'common_name': remote.name,
+            'health_status': remote.healthStatus,
+            'history_logs': remote.historyLogs,
+          };
+
+    final Plant mapped = _plantFromBackendJson(payload);
+    final idx = plants.indexWhere((p) => p.id == mapped.id);
+    if (idx != -1) {
+      plants[idx] = mapped;
+    } else {
+      plants.insert(0, mapped);
+    }
+
+    notifyListeners();
+    return mapped;
   }
 
 
@@ -802,10 +922,12 @@ class AppState extends ChangeNotifier {
     ),
   ];
 
-  void signIn(String e) {
+  void signIn(String e, {bool reloadPlants = true}) {
     signedIn = true;
-    loadUserPlants();
     email = e;
+    if (reloadPlants) {
+      loadUserPlants();
+    }
     notifyListeners();
   }
 
@@ -820,6 +942,9 @@ class AppState extends ChangeNotifier {
     await prefs.remove('cached_city');
     await prefs.remove('has_pets');
     await prefs.remove('has_children');
+    await prefs.remove('remind_watering');
+    await prefs.remove('remind_seasonal');
+    await prefs.remove('remind_recovery');
 
     signedIn = false;
     onboarded = false;
@@ -829,7 +954,12 @@ class AppState extends ChangeNotifier {
     locationGranted = false;
     hasPets = false;
     hasKids = false;
+    remindWatering = true;
+    remindSeasonal = true;
+    remindRecovery = true;
     plants.clear();
+    _plantSchedules.clear();
+    tasks = [];
     notifyListeners();
   }
 
@@ -837,9 +967,6 @@ class AppState extends ChangeNotifier {
     locationGranted = true;
     notifyListeners();
   }
-
-
-
 
   Future<void> setSafety({bool? pets, bool? kids}) async {
     if (pets != null) hasPets = pets;
@@ -855,14 +982,49 @@ class AppState extends ChangeNotifier {
         await ApiClient().updateOnboardingProfile(
           gpsLat: latitude,
           gpsLon: longitude,
-          cityName: liveWeather?.cityName,
+          cityName: liveWeather?.cityName ?? prefs.getString('cached_city'),
           hasPets: hasPets,
           hasChildren: hasKids,
+          notificationPrefs: notificationPrefsMap,
         );
       } catch (e) {
         debugPrint('Failed to sync safety update: $e');
       }
     }
+  }
+
+  Future<void> setNotificationPrefs({
+    bool? watering,
+    bool? seasonal,
+    bool? recovery,
+  }) async {
+    if (watering != null) remindWatering = watering;
+    if (seasonal != null) remindSeasonal = seasonal;
+    if (recovery != null) remindRecovery = recovery;
+    notifyListeners();
+
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('remind_watering', remindWatering);
+    await prefs.setBool('remind_seasonal', remindSeasonal);
+    await prefs.setBool('remind_recovery', remindRecovery);
+
+    if (signedIn && onboarded) {
+      try {
+        await ApiClient().updateOnboardingProfile(
+          gpsLat: latitude,
+          gpsLon: longitude,
+          cityName: liveWeather?.cityName ?? prefs.getString('cached_city'),
+          hasPets: hasPets,
+          hasChildren: hasKids,
+          notificationPrefs: notificationPrefsMap,
+        );
+      } catch (e) {
+        debugPrint('Failed to sync notification preferences: $e');
+      }
+    }
+
+    // Immediately apply muted/unmuted categories to local offline fallback alarms
+    await _rescheduleLocalAlarmsForAllPlants();
   }
 
   Future<void> finishOnboarding() async {
@@ -873,6 +1035,7 @@ class AppState extends ChangeNotifier {
         cityName: liveWeather?.cityName,
         hasPets: hasPets,
         hasChildren: hasKids,
+        notificationPrefs: notificationPrefsMap,
       );
     } catch (e) {
       debugPrint('Failed to sync onboarding to backend: $e');
@@ -883,6 +1046,9 @@ class AppState extends ChangeNotifier {
     await prefs.setBool('has_home_location', latitude != null && longitude != null);
     await prefs.setBool('has_pets', hasPets);
     await prefs.setBool('has_children', hasKids);
+    await prefs.setBool('remind_watering', remindWatering);
+    await prefs.setBool('remind_seasonal', remindSeasonal);
+    await prefs.setBool('remind_recovery', remindRecovery);
     if (latitude != null) await prefs.setDouble('cached_lat', latitude!);
     if (longitude != null) await prefs.setDouble('cached_lon', longitude!);
 
@@ -897,10 +1063,19 @@ class AppState extends ChangeNotifier {
 
   /// Closed loop: log the task, then the engine reschedules from the forecast.
   Future<String> completeTask(CareTask t) async {
+    if (!ApiClient().isValidMongoId(t.plantId)) {
+      debugPrint('Skipping sync for non-MongoDB plantId: ${t.plantId}');
+      return 'Invalid plant ID. Please refresh your plants and try again.';
+    }
+
     t.done = true;
     notifyListeners();
 
-    final actionType = t.category == 'nutrition' ? 'NUTRITION' : 'WATER';
+    final String actionType = switch (t.category) {
+      'nutrition' => 'NUTRITION',
+      'relocation' => 'RELOCATE',
+      _ => 'WATER',
+    };
 
     try {
       final updated = await ApiClient().completeCareTask(
@@ -909,19 +1084,49 @@ class AppState extends ChangeNotifier {
         notes: '${t.action} (${t.amount})',
       );
 
-      // Update local plant history
-      final idx = plants.indexWhere((p) => p.id == t.plantId);
-      if (idx != -1) {
-        plants[idx].history.insert(0, 'Today: ${t.action} (${t.amount})');
+      if (updated.plantId.isNotEmpty) {
+        _plantSchedules[updated.plantId] = updated;
       }
 
-      // Reschedule local offline fallback alarms with the new server dates
-      await NotificationService.instance.schedulePlantFallbackAlarms(updated);
+      // Update local plant spot & history
+      final idx = plants.indexWhere((p) => p.id == t.plantId);
+      final String newRoom = (t.targetRoom != null && t.targetRoom!.trim().isNotEmpty)
+          ? t.targetRoom!.trim()
+          : t.action
+              .replaceFirst(RegExp(r'^Move to\s+', caseSensitive: false), '')
+              .trim();
+
+      if (idx != -1) {
+        if (actionType == 'RELOCATE') {
+          if (newRoom.isNotEmpty) {
+            plants[idx].spot = newRoom;
+          }
+          plants[idx].history.insert(
+            0,
+            'Today: Moved to ${newRoom.isNotEmpty ? newRoom : plants[idx].spot} (${t.amount})',
+          );
+        } else {
+          plants[idx].history.insert(0, 'Today: ${t.action} (${t.amount})');
+        }
+      }
+
+      // Reschedule local offline fallback alarms with the new server dates & user prefs
+      await NotificationService.instance.schedulePlantFallbackAlarms(
+        updated,
+        remindWatering: remindWatering,
+        remindRecovery: remindRecovery,
+      );
 
       notifyListeners();
 
+      if (actionType == 'RELOCATE') {
+        return newRoom.isNotEmpty
+            ? 'Moved ${t.plantName} to $newRoom.'
+            : t.nextAfter;
+      }
+
       final nextDate =
-      actionType == 'NUTRITION' ? updated.nextNutritionDate : updated.nextWaterDate;
+          actionType == 'NUTRITION' ? updated.nextNutritionDate : updated.nextWaterDate;
       if (nextDate != null) {
         final days = nextDate.difference(DateTime.now()).inDays.clamp(1, 365);
         return 'Saved! Next ${actionType.toLowerCase()} scheduled in $days days.';
@@ -940,9 +1145,15 @@ class AppState extends ChangeNotifier {
     plants.insert(
       0,
       Plant(
-        id: id, species: s, nickname: nick,
-        health: HealthState.thriving, heightCm: h, potCm: pot, spot: spot,
-        daysSinceCheckup: 0, checkups: [const CheckupEntry('Today', 0.9, 'First photo added.')],
+        id: id,
+        species: s,
+        nickname: nick,
+        health: HealthState.thriving,
+        heightCm: h,
+        potCm: pot,
+        spot: spot,
+        daysSinceCheckup: 0,
+        checkups: [const CheckupEntry('Today', 0.9, 'First photo added.')],
         history: ['Today: Added to your garden'],
       ),
     );
@@ -950,7 +1161,14 @@ class AppState extends ChangeNotifier {
   }
 
   void logCheckup(Plant p, Diagnosis d) {
-    p.checkups.insert(0, CheckupEntry('Today', d.healthy ? 0.92 : 0.7, d.healthy ? 'Looks healthy.' : d.condition));
+    p.checkups.insert(
+      0,
+      CheckupEntry(
+        'Today',
+        d.healthy ? 0.92 : 0.7,
+        d.healthy ? 'Looks healthy.' : d.condition,
+      ),
+    );
     p.daysSinceCheckup = 0;
     p.activeIssue = d.healthy ? null : d.condition;
     p.health = d.healthy ? HealthState.thriving : HealthState.recovering;
@@ -958,31 +1176,20 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  void recordDiagnosticScheduleUpdate(Plant p, PlantScheduleData updated) {
+    if (updated.plantId.isNotEmpty) {
+      _plantSchedules[updated.plantId] = updated;
+    }
+    p.health = _parseHealthState(updated.healthStatus);
+    p.daysSinceCheckup = 0;
+    p.history.insert(0, 'Today: AI Checkup (${updated.healthStatus})');
+    notifyListeners();
+  }
+
   @override
   void dispose() {
     _luxSubscription?.cancel();
     super.dispose();
-  }
-}
-
-// ============================================================================
-// AI SERVICE STUBS — swap with ONNX Runtime / FastAPI calls
-// ============================================================================
-class PlantAI {
-  static Future<List<Candidate>> identify(File photo) async {
-    await Future.delayed(const Duration(milliseconds: 1800));
-    // Mock: low top-1 confidence so the picker appears.
-    return [Candidate(kSpecies[0], 0.52), Candidate(kSpecies[1], 0.31), Candidate(kSpecies[2], 0.11)];
-  }
-
-  static Future<Diagnosis> diagnose(File photo, Plant plant) async {
-    await Future.delayed(const Duration(milliseconds: 1800));
-    return const Diagnosis(
-      'Early tip burn', 0.88,
-      'Switch to distilled or rain water, raise humidity above 65%, and trim only the fully brown tips. '
-          'Your last two check-ins show the same pattern, so recheck in 3 days.',
-      false,
-    );
   }
 }
 
@@ -1180,12 +1387,6 @@ class _RootState extends State<Root> {
   final app = globalAppState;
 
   @override
-  void dispose() {
-    app.dispose();
-    super.dispose();
-  }
-
-  @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: app,
     builder: (_, __) => AnimatedSwitcher(
@@ -1236,31 +1437,14 @@ class _AuthScreenState extends State<AuthScreen> {
         fullName: _register ? _name.text.trim() : '',
       );
 
-      // if(token.isNotEmpty){
-      //   await globalAppState.hydrateFromStorage();
-      //   await NotificationService.instance.syncTokenAfterLogin();
-      //
-      //   final plants = await ApiClient().fetchMyPlants();
-      //   for(final p in plants){
-      //     PlantScheduleData pmap = PlantScheduleData.fromJson(p);
-      //     await NotificationService.instance.schedulePlantFallbackAlarms(pmap);
-      //   }
-      // }
-
       if (token.isNotEmpty) {
         await widget.app.hydrateFromStorage();
         await widget.app.loadUserPlants();
         await NotificationService.instance.syncTokenAfterLogin();
-
-        final plants = await ApiClient().fetchMyPlants();
-        for (final p in plants) {
-          final pmap = PlantScheduleData.fromJson(p);
-          await NotificationService.instance.schedulePlantFallbackAlarms(pmap);
-        }
       }
 
       if (mounted) {
-        widget.app.signIn(_email.text.trim());
+        widget.app.signIn(_email.text.trim(), reloadPlants: token.isEmpty);
       }
     } on DioException catch (e, st) {
       if (mounted) {
@@ -1382,20 +1566,6 @@ class _AuthScreenState extends State<AuthScreen> {
                           ? const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2.4, color: Colors.white))
                           : Text(_register ? 'Create account' : 'Sign in'),
                     ),
-                    const SizedBox(height: 12),
-                    Row(children: [
-                      Expanded(child: OutlinedButton.icon(
-                        onPressed: () => widget.app.signIn('you@gmail.com'), // TODO: Google SSO
-                        icon: const Icon(Icons.g_mobiledata, size: 28),
-                        label: const Text('Google'),
-                      )),
-                      const SizedBox(width: 10),
-                      Expanded(child: OutlinedButton.icon(
-                        onPressed: () => widget.app.signIn('you@icloud.com'), // TODO: Apple SSO
-                        icon: const Icon(Icons.apple, size: 22),
-                        label: const Text('Apple'),
-                      )),
-                    ]),
                   ]),
                 ),
               ),
@@ -1996,7 +2166,11 @@ class PlantsTab extends StatelessWidget {
             itemBuilder: (_, i) {
               final p = app.plants[i];
               return SoftCard(
-                onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => PlantDetail(app: app, plant: p))),
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute(
+                    builder: (_) => PlantDetailProfileScreen(app: app, plant: p),
+                  ),
+                ),
                 child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                   HealthRing(value: p.greenness, color: p.health.color, size: 58, child: Icon(p.health.icon, color: p.health.color, size: 22)),
                   const Spacer(),
@@ -2012,116 +2186,6 @@ class PlantsTab extends StatelessWidget {
       ]),
     ),
   );
-}
-
-class PlantDetail extends StatelessWidget {
-  final AppState app;
-  final Plant plant;
-  const PlantDetail({super.key, required this.app, required this.plant});
-
-  Widget _row(IconData i, String label, String v) => Padding(
-    padding: const EdgeInsets.symmetric(vertical: 6),
-    child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Icon(i, size: 20, color: C.moss),
-      const SizedBox(width: 12),
-      Expanded(child: Text.rich(TextSpan(children: [
-        TextSpan(text: '$label  ', style: const TextStyle(color: C.muted)),
-        TextSpan(text: v, style: const TextStyle(fontWeight: FontWeight.w600)),
-      ]))),
-    ]),
-  );
-
-  @override
-  Widget build(BuildContext context) {
-    final t = Theme.of(context).textTheme;
-    return ListenableBuilder(
-      listenable: app,
-      builder: (_, __) {
-        final p = plant;
-        return Scaffold(
-          appBar: AppBar(),
-          body: ListView(padding: const EdgeInsets.fromLTRB(20, 0, 20, 32), children: [
-            Row(children: [
-              HealthRing(value: p.greenness, color: p.health.color, size: 84,
-                  child: Text('${(p.greenness * 100).round()}%', style: TextStyle(fontWeight: FontWeight.w800, color: p.health.color))),
-              const SizedBox(width: 16),
-              Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text(p.nickname, style: t.headlineMedium),
-                Text(p.species.sci, style: const TextStyle(fontStyle: FontStyle.italic, color: C.muted)),
-                const SizedBox(height: 8),
-                Pill(p.health.label, p.health.color, icon: p.health.icon),
-              ])),
-            ]),
-            if (p.activeIssue != null) ...[
-              const SizedBox(height: 16),
-              SoftCard(
-                color: C.clay.withValues(alpha: 0.1),
-                child: Row(children: [
-                  const Icon(Icons.healing_rounded, color: C.clay),
-                  const SizedBox(width: 10),
-                  Expanded(child: Text('Active issue: ${p.activeIssue}', style: const TextStyle(fontWeight: FontWeight.w700))),
-                ]),
-              ),
-            ],
-            const Title2('What it needs'),
-            SoftCard(child: Column(children: [
-              _row(Icons.light_mode_outlined, 'Light', p.species.light),
-              _row(Icons.water_drop_outlined, 'Water', p.species.water),
-              _row(Icons.air_rounded, 'Humidity', p.species.humidity),
-              _row(Icons.straighten_rounded, 'Size', '${p.heightCm.round()} cm tall · ${p.potCm.round()} cm pot'),
-              _row(Icons.place_outlined, 'Spot', p.spot),
-            ])),
-            const SizedBox(height: 12),
-            SoftCard(
-              color: p.species.toxic ? C.amber.withValues(alpha: 0.12) : C.sage,
-              child: Row(children: [
-                Icon(p.species.toxic ? Icons.warning_amber_rounded : Icons.verified_rounded, color: p.species.toxic ? C.amber : C.moss),
-                const SizedBox(width: 10),
-                Expanded(child: Text(p.species.toxicNote, style: const TextStyle(fontSize: 13.5))),
-              ]),
-            ),
-            const Title2('Check-ins'),
-            FilledButton.icon(
-              onPressed: () => Navigator.of(context).push(MaterialPageRoute(fullscreenDialog: true, builder: (_) => ScanFlow(app: app, checkupFor: p))),
-              icon: const Icon(Icons.photo_camera_rounded),
-              label: Text(p.daysUntilCheckup == 0 ? 'Take check-in photo (due now)' : 'Take check-in photo'),
-            ),
-            const SizedBox(height: 6),
-            Text('Next check-in ${p.daysUntilCheckup == 0 ? 'is due' : 'in ${p.daysUntilCheckup} days'} · every ${p.checkupIntervalDays} days'
-                '${p.health == HealthState.recovering ? ' while recovering' : ''}',
-                style: const TextStyle(color: C.muted, fontSize: 13)),
-            const SizedBox(height: 12),
-            ...p.checkups.map((c) => Padding(
-              padding: const EdgeInsets.only(bottom: 8),
-              child: SoftCard(
-                padding: const EdgeInsets.all(14),
-                child: Row(children: [
-                  SizedBox(width: 58, child: Text(c.date, style: const TextStyle(color: C.muted, fontSize: 13))),
-                  Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(9),
-                      child: LinearProgressIndicator(value: c.greenness, minHeight: 7, backgroundColor: C.sage, color: C.moss),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(c.note, style: const TextStyle(fontSize: 13)),
-                  ])),
-                ]),
-              ),
-            )),
-            const Title2('History'),
-            ...p.history.map((h) => Padding(
-              padding: const EdgeInsets.only(bottom: 8),
-              child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                const Padding(padding: EdgeInsets.only(top: 6), child: Icon(Icons.circle, size: 8, color: C.moss)),
-                const SizedBox(width: 10),
-                Expanded(child: Text(h)),
-              ]),
-            )),
-          ]),
-        );
-      },
-    );
-  }
 }
 
 // ============================================================================
@@ -2469,12 +2533,24 @@ class _SettingsTabState extends State<SettingsTab> {
               ])),
               const Title2('Notifications'),
               SoftCard(padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6), child: Column(children: [
-                SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('Watering reminders'), value: app.remindWatering,
-                    onChanged: (v) => app.toggleSetting(() => app.remindWatering = v)),
-                SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('Seasonal and weather move alerts'), value: app.remindSeasonal,
-                    onChanged: (v) => app.toggleSetting(() => app.remindSeasonal = v)),
-                SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('Recovery mode alerts'), value: app.remindRecovery,
-                    onChanged: (v) => app.toggleSetting(() => app.remindRecovery = v)),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Watering reminders'),
+                  value: app.remindWatering,
+                  onChanged: (v) => app.setNotificationPrefs(watering: v),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Seasonal and weather move alerts'),
+                  value: app.remindSeasonal,
+                  onChanged: (v) => app.setNotificationPrefs(seasonal: v),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Recovery mode alerts'),
+                  value: app.remindRecovery,
+                  onChanged: (v) => app.setNotificationPrefs(recovery: v),
+                ),
               ])),
               const Title2('Location & weather telemetry'),
               SoftCard(
@@ -2670,9 +2746,23 @@ class _ScanFlowState extends State<ScanFlow> {
 
     try {
       if (isCheckup) {
+        final plantId = widget.checkupFor!.id.toString();
+        if (!ApiClient().isValidMongoId(plantId)) {
+          if (mounted) {
+            setState(() => phase = Phase.review);
+            toast(context, 'Invalid plant ID for diagnostic checkup.', error: true);
+          }
+          return;
+        }
         final json = await ApiClient().diagnosePlantImage(
           filePath: photo!.path,
-          plantId: widget.checkupFor!.id.toString(),
+          plantId: plantId,
+        );
+        final updatedSchedule = PlantScheduleData.fromJson(json);
+        await NotificationService.instance.schedulePlantFallbackAlarms(
+          updatedSchedule,
+          remindWatering: widget.app.remindWatering,
+          remindRecovery: widget.app.remindRecovery,
         );
         if (!mounted) return;
         setState(() {
@@ -3025,49 +3115,59 @@ final AppState globalAppState = AppState();
 
 
 Future<void> _handleNotificationRoute(String plantId, String actionType) async {
+  if (!globalAppState.signedIn) return;
   final nav = rootNavigatorKey.currentState;
   if (nav == null) return;
 
   final api = ApiClient();
+  if (!api.isValidMongoId(plantId)) {
+    debugPrint('Ignoring notification deep link with invalid plant_id: $plantId');
+    return;
+  }
 
-  // 1. Try local state first using your `Plant` model
+  // 1. Try local state first using the Plant model
   Plant? specimen = globalAppState.plants
       .cast<Plant?>()
       .firstWhere((p) => p!.id == plantId, orElse: () => null);
 
-  // 2. If not in memory (e.g., app launched from terminated state), fetch from GET /plants/{plant_id}
-  if (specimen == null && api.isValidMongoId(plantId)) {
+  // 2. If not in memory (e.g., cold start or uncached specimen), fetch from GET /plants/{plant_id}
+  if (specimen == null) {
     try {
       final remote = await api.fetchPlantById(plantId);
-      await NotificationService.instance.schedulePlantFallbackAlarms(remote);
-
-      // Re-check state if your AppState has a refresh/load method, or pass the fetched plant
-      specimen = globalAppState.plants
-          .cast<Plant?>()
-          .firstWhere((p) => p!.id == plantId, orElse: () => null);
+      await NotificationService.instance.schedulePlantFallbackAlarms(
+        remote,
+        remindWatering: globalAppState.remindWatering,
+        remindRecovery: globalAppState.remindRecovery,
+      );
+      specimen = globalAppState.upsertPlantFromSchedule(remote);
     } catch (e) {
       debugPrint('Failed to fetch deep-linked plant $plantId: $e');
       return;
     }
   }
 
-  if (specimen == null) return;
-
-  // 3. Route to PlantDetailProfileScreen with the action_type banner/camera trigger
-  nav.push(MaterialPageRoute(
-    builder: (_) => PlantDetailProfileScreen(
-      plant: specimen!,
-      initialActionType: actionType, // 'WATER' | 'NUTRITION' | 'CHECKUP' | 'RELOCATE'
+  // 3. Push unified PlantDetailProfileScreen with the action_type banner/camera trigger
+  nav.push(
+    MaterialPageRoute(
+      builder: (_) => PlantDetailProfileScreen(
+        plant: specimen!,
+        initialActionType: actionType, // 'WATER' | 'NUTRITION' | 'CHECKUP' | 'RELOCATE'
+      ),
     ),
-  ));
+  );
 }
 
+// ============================================================================
+// UNIFIED PLANT DETAIL & DEEP-LINK PROFILE SCREEN
+// ============================================================================
 class PlantDetailProfileScreen extends StatefulWidget {
+  final AppState? app;
   final Plant plant;
-  final String? initialActionType; // 'WATER', 'NUTRITION', 'CHECKUP', 'RELOCATE'
+  final String? initialActionType; // 'WATER' | 'NUTRITION' | 'CHECKUP' | 'RELOCATE'
 
   const PlantDetailProfileScreen({
     super.key,
+    this.app,
     required this.plant,
     this.initialActionType,
   });
@@ -3080,16 +3180,31 @@ class PlantDetailProfileScreen extends StatefulWidget {
 class _PlantDetailProfileScreenState extends State<PlantDetailProfileScreen> {
   bool _isUploadingDiagnosis = false;
 
+  AppState get _app => widget.app ?? globalAppState;
+
+  Plant get _currentPlant => _app.plants.firstWhere(
+        (p) => p.id == widget.plant.id,
+        orElse: () => widget.plant,
+      );
+
   @override
   void initState() {
     super.initState();
-    if (widget.initialActionType == 'CHECKUP') {
+    if (widget.initialActionType?.toUpperCase() == 'CHECKUP') {
       WidgetsBinding.instance
           .addPostFrameCallback((_) => _runDiagnosticCamera());
     }
   }
 
   Future<void> _runDiagnosticCamera() async {
+    final plant = _currentPlant;
+    if (!ApiClient().isValidMongoId(plant.id)) {
+      if (mounted) {
+        toast(context, 'Invalid plant ID for diagnostic checkup.', error: true);
+      }
+      return;
+    }
+
     final picker = ImagePicker();
     final XFile? photo = await picker.pickImage(
       source: ImageSource.camera,
@@ -3101,71 +3216,184 @@ class _PlantDetailProfileScreenState extends State<PlantDetailProfileScreen> {
     try {
       final responseMap = await ApiClient().diagnosePlantImage(
         filePath: photo.path,
-        plantId: widget.plant.id,
+        plantId: plant.id,
       );
       final updated = PlantScheduleData.fromJson(responseMap);
 
+      // Update in-memory plant checkup/health state from diagnosis payload
+      if (responseMap.containsKey('condition') ||
+          responseMap.containsKey('healthy')) {
+        _app.logCheckup(plant, Diagnosis.fromJson(responseMap));
+      } else {
+        _app.recordDiagnosticScheduleUpdate(plant, updated);
+      }
+
       // Reschedule local fallback alarms (+3d checkup if Recovery Mode triggered)
-      await NotificationService.instance.schedulePlantFallbackAlarms(updated);
+      await NotificationService.instance.schedulePlantFallbackAlarms(
+        updated,
+        remindWatering: _app.remindWatering,
+        remindRecovery: _app.remindRecovery,
+      );
 
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Diagnosis complete. Status: ${updated.healthStatus}'),
-        ),
-      );
+      toast(context, 'Diagnosis complete. Status: ${updated.healthStatus}');
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          backgroundColor: Colors.red.shade800,
-          content: Text('Error: $e'),
-        ),
-      );
+      toast(context, 'Diagnostic failed: $e', error: true);
     } finally {
       if (mounted) setState(() => _isUploadingDiagnosis = false);
     }
   }
 
-  Widget _buildActionBanner() {
-    switch (widget.initialActionType) {
+  Widget _needRow(IconData icon, String label, String value) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(icon, size: 20, color: C.moss),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text.rich(
+                TextSpan(
+                  children: [
+                    TextSpan(
+                      text: '$label  ',
+                      style: const TextStyle(color: C.muted),
+                    ),
+                    TextSpan(
+                      text: value,
+                      style: const TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+
+  Widget _buildActionBanner(Plant p) {
+    final action = widget.initialActionType?.toUpperCase();
+    switch (action) {
       case 'WATER':
         return Padding(
           padding: const EdgeInsets.only(bottom: 16),
-          child: Card(
-            color: Colors.blue.shade50,
-            child: ListTile(
-              leading: const Icon(Icons.water_drop, color: Colors.blue),
-              title: Text('Watering Due: ${widget.plant.nickname}'),
-              subtitle: const Text('Hydrate soil thoroughly and log completion.'),
+          child: SoftCard(
+            color: C.fern.withValues(alpha: 0.10),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Icon(Icons.water_drop_rounded, color: C.fern),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Watering Due: ${p.nickname}',
+                        style: const TextStyle(fontWeight: FontWeight.w800),
+                      ),
+                      const SizedBox(height: 2),
+                      const Text(
+                        'Hydrate soil thoroughly and log completion from Today.',
+                        style: TextStyle(color: C.muted, fontSize: 13),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ),
           ),
         );
       case 'NUTRITION':
         return Padding(
           padding: const EdgeInsets.only(bottom: 16),
-          child: Card(
-            color: Colors.green.shade50,
-            child: ListTile(
-              leading: const Icon(Icons.science, color: Colors.green),
-              title: Text('Nutrition Due: ${widget.plant.nickname}'),
-              subtitle: const Text(
-                'Apply balanced liquid NPK fertilizer at half-strength.',
-              ),
+          child: SoftCard(
+            color: C.moss.withValues(alpha: 0.14),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Icon(Icons.spa_rounded, color: C.moss),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Nutrition Due: ${p.nickname}',
+                        style: const TextStyle(fontWeight: FontWeight.w800),
+                      ),
+                      const SizedBox(height: 2),
+                      const Text(
+                        'Apply balanced liquid NPK fertilizer at half-strength.',
+                        style: TextStyle(color: C.muted, fontSize: 13),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      case 'CHECKUP':
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 16),
+          child: SoftCard(
+            color: C.clay.withValues(alpha: 0.12),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Icon(Icons.healing_rounded, color: C.clay),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        p.health == HealthState.recovering
+                            ? 'Recovery Checkup: ${p.nickname}'
+                            : 'Health Checkup: ${p.nickname}',
+                        style: const TextStyle(fontWeight: FontWeight.w800),
+                      ),
+                      const SizedBox(height: 2),
+                      const Text(
+                        'Capture a clear leaf photo so AI can evaluate recovery progress.',
+                        style: TextStyle(color: C.muted, fontSize: 13),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ),
           ),
         );
       case 'RELOCATE':
         return Padding(
           padding: const EdgeInsets.only(bottom: 16),
-          child: Card(
-            color: Colors.amber.shade50,
-            child: ListTile(
-              leading: const Icon(Icons.wb_twilight, color: Colors.amber),
-              title: const Text('Relocation Recommended'),
-              subtitle: Text(
-                'Current spot: ${widget.plant.spot}. Solar shift or weather alert detected—adjust light placement.',
-              ),
+          child: SoftCard(
+            color: C.amber.withValues(alpha: 0.14),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Icon(Icons.open_with_rounded, color: C.amber),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Relocation Recommended',
+                        style: TextStyle(fontWeight: FontWeight.w800),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        'Current spot: ${p.spot}. Solar shift or weather alert detected—adjust light placement.',
+                        style: const TextStyle(color: C.muted, fontSize: 13),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ),
           ),
         );
@@ -3176,125 +3404,254 @@ class _PlantDetailProfileScreenState extends State<PlantDetailProfileScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final plant = widget.plant;
+    final t = Theme.of(context).textTheme;
+    return ListenableBuilder(
+      listenable: _app,
+      builder: (_, __) {
+        final p = _currentPlant;
+        final toxicFlag = p.species.toxic;
+        final householdShield = _app.safetyOn && toxicFlag;
 
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(plant.nickname),
-      ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: _isUploadingDiagnosis ? null : _runDiagnosticCamera,
-        icon: _isUploadingDiagnosis
-            ? const SizedBox(
-          width: 18,
-          height: 18,
-          child: CircularProgressIndicator(strokeWidth: 2),
-        )
-            : const Icon(Icons.camera_alt),
-        label: const Text('AI Checkup'),
-      ),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          _buildActionBanner(),
-
-          // 1. Overview & Physical Specs Card
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    plant.nickname,
-                    style: const TextStyle(
-                      fontSize: 20,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                  Text(
-                    plant.species.toString(),
-                    style: const TextStyle(
-                      fontSize: 14,
-                      fontStyle: FontStyle.italic,
-                      color: Colors.black54,
-                    ),
-                  ),
-                  const Divider(height: 24),
-                  Text('• Placement Spot: ${plant.spot}'),
-                  Text('• Dimensions: ${plant.heightCm} cm tall • ${plant.potCm} cm pot'),
-                  Text('• Health State: ${plant.health.name}'),
-                  Text('• Days Since Last Checkup: ${plant.daysSinceCheckup} days'),
-                  if (plant.activeIssue != null && plant.activeIssue!.isNotEmpty) ...[
-                    const SizedBox(height: 10),
-                    Container(
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(
-                        color: Colors.red.shade50,
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Text(
-                        'Active Issue: ${plant.activeIssue}',
-                        style: TextStyle(
-                          color: Colors.red.shade900,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                  ],
-                ],
-              ),
+        return Scaffold(
+          appBar: AppBar(
+            title: Text(
+              p.nickname,
+              style: const TextStyle(fontWeight: FontWeight.w700),
             ),
           ),
-          const SizedBox(height: 16),
-
-          // 2. Checkup Entries (Newest First)
-          if (plant.checkups.isNotEmpty)
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text(
-                      'Checkup Timeline',
-                      style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+          floatingActionButton: FloatingActionButton.extended(
+            backgroundColor: C.fern,
+            foregroundColor: Colors.white,
+            onPressed: _isUploadingDiagnosis ? null : _runDiagnosticCamera,
+            icon: _isUploadingDiagnosis
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: Colors.white,
                     ),
-                    const SizedBox(height: 8),
-                    ...plant.checkups.map((entry) => ListTile(
-                      contentPadding: EdgeInsets.zero,
-                      leading: const Icon(Icons.photo_camera_back_outlined),
-                      title: Text(entry.toString()),
-                    )),
+                  )
+                : const Icon(Icons.camera_alt_rounded),
+            label: Text(_isUploadingDiagnosis ? 'Diagnosing...' : 'AI Checkup'),
+          ),
+          body: ListView(
+            padding: const EdgeInsets.fromLTRB(20, 8, 20, 96),
+            children: [
+              _buildActionBanner(p),
+
+              // 1. Specimen Header + Health Ring
+              Row(
+                children: [
+                  HealthRing(
+                    value: p.greenness,
+                    color: p.health.color,
+                    size: 84,
+                    child: Text(
+                      '${(p.greenness * 100).round()}%',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w800,
+                        color: p.health.color,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 16),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(p.nickname, style: t.headlineMedium),
+                        if (p.species.sci.isNotEmpty)
+                          Text(
+                            p.species.sci,
+                            style: const TextStyle(
+                              fontStyle: FontStyle.italic,
+                              color: C.muted,
+                            ),
+                          ),
+                        const SizedBox(height: 8),
+                        Pill(p.health.label, p.health.color, icon: p.health.icon),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+
+              if (p.activeIssue != null && p.activeIssue!.isNotEmpty) ...[
+                const SizedBox(height: 16),
+                SoftCard(
+                  color: C.clay.withValues(alpha: 0.1),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.healing_rounded, color: C.clay),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          'Active issue: ${p.activeIssue}',
+                          style: const TextStyle(fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+
+              // 2. Biological Needs & Placement Specs
+              const Title2('What it needs'),
+              SoftCard(
+                child: Column(
+                  children: [
+                    _needRow(Icons.light_mode_outlined, 'Light', p.species.light),
+                    _needRow(Icons.water_drop_outlined, 'Water', p.species.water),
+                    _needRow(Icons.air_rounded, 'Humidity', p.species.humidity),
+                    _needRow(
+                      Icons.straighten_rounded,
+                      'Size',
+                      '${p.heightCm.round()} cm tall · ${p.potCm.round()} cm pot',
+                    ),
+                    _needRow(Icons.place_outlined, 'Spot', p.spot),
                   ],
                 ),
               ),
-            ),
-          const SizedBox(height: 16),
 
-          // 3. Care & Diagnostic History Logs (Newest First)
-          if (plant.history.isNotEmpty)
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(16),
+              // 3. Toxicity Shield
+              const SizedBox(height: 12),
+              SoftCard(
+                color: toxicFlag ? C.amber.withValues(alpha: 0.12) : C.sage,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Text(
-                      'Care & Diagnostic History',
-                      style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                    Row(
+                      children: [
+                        Icon(
+                          toxicFlag
+                              ? Icons.warning_amber_rounded
+                              : Icons.verified_rounded,
+                          color: toxicFlag ? C.amber : C.moss,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            p.species.toxicNote,
+                            style: const TextStyle(fontSize: 13.5),
+                          ),
+                        ),
+                      ],
                     ),
-                    const SizedBox(height: 8),
-                    ...plant.history.map((item) => Padding(
-                      padding: const EdgeInsets.only(bottom: 6),
-                      child: Text('• $item'),
-                    )),
+                    if (householdShield) ...[
+                      const SizedBox(height: 8),
+                      const Pill(
+                        'Household shield: keep off the floor',
+                        C.amber,
+                        icon: Icons.shield_outlined,
+                      ),
+                    ],
                   ],
                 ),
               ),
-            ),
-        ],
-      ),
+
+              // 4. Check-ins & Live Diagnostic Launch
+              const Title2('Check-ins'),
+              FilledButton.icon(
+                onPressed: () => Navigator.of(context).push(
+                  MaterialPageRoute(
+                    fullscreenDialog: true,
+                    builder: (_) => ScanFlow(app: _app, checkupFor: p),
+                  ),
+                ),
+                icon: const Icon(Icons.photo_camera_rounded),
+                label: Text(
+                  p.daysUntilCheckup == 0
+                      ? 'Take check-in photo (due now)'
+                      : 'Take check-in photo',
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                'Next check-in ${p.daysUntilCheckup == 0 ? 'is due' : 'in ${p.daysUntilCheckup} days'} · '
+                'every ${p.checkupIntervalDays} days'
+                '${p.health == HealthState.recovering ? ' while recovering' : ''}',
+                style: const TextStyle(color: C.muted, fontSize: 13),
+              ),
+              const SizedBox(height: 12),
+              if (p.checkups.isEmpty)
+                const SoftCard(
+                  padding: EdgeInsets.all(14),
+                  child: Text(
+                    'No photo check-ins recorded yet. Tap AI Checkup or Take check-in photo to log a baseline.',
+                    style: TextStyle(color: C.muted, fontSize: 13),
+                  ),
+                )
+              else
+                ...p.checkups.map(
+                  (c) => Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: SoftCard(
+                      padding: const EdgeInsets.all(14),
+                      child: Row(
+                        children: [
+                          SizedBox(
+                            width: 58,
+                            child: Text(
+                              c.date,
+                              style: const TextStyle(
+                                color: C.muted,
+                                fontSize: 13,
+                              ),
+                            ),
+                          ),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                ClipRRect(
+                                  borderRadius: BorderRadius.circular(9),
+                                  child: LinearProgressIndicator(
+                                    value: c.greenness,
+                                    minHeight: 7,
+                                    backgroundColor: C.sage,
+                                    color: C.moss,
+                                  ),
+                                ),
+                                const SizedBox(height: 6),
+                                Text(c.note, style: const TextStyle(fontSize: 13)),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+
+              // 5. Care & Diagnostic History
+              const Title2('History'),
+              if (p.history.isEmpty)
+                const Text(
+                  'No care logs recorded yet.',
+                  style: TextStyle(color: C.muted, fontSize: 13),
+                )
+              else
+                ...p.history.map(
+                  (h) => Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Padding(
+                          padding: EdgeInsets.only(top: 6),
+                          child: Icon(Icons.circle, size: 8, color: C.moss),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(child: Text(h)),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        );
+      },
     );
   }
 }

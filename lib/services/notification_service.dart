@@ -3,6 +3,7 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:timezone/data/latest_all.dart' as tz;
 import 'package:timezone/timezone.dart' as tz;
 import 'apiClient.dart';
@@ -21,7 +22,7 @@ class NotificationService {
 
   final FirebaseMessaging _fcm = FirebaseMessaging.instance;
   final FlutterLocalNotificationsPlugin _localNotifications =
-  FlutterLocalNotificationsPlugin();
+      FlutterLocalNotificationsPlugin();
 
   static const AndroidNotificationChannel _careChannel = AndroidNotificationChannel(
     'plant_care_alerts',
@@ -31,6 +32,10 @@ class NotificationService {
   );
 
   DeepLinkCallback? _onDeepLink;
+  ({String plantId, String actionType})? _pendingInitialDeepLink;
+  bool _isRouterReady = false;
+
+  bool get hasPendingInitialDeepLink => _pendingInitialDeepLink != null;
 
   Future<void> initialize({required DeepLinkCallback onDeepLink}) async {
     _onDeepLink = onDeepLink;
@@ -50,16 +55,35 @@ class NotificationService {
       settings: const InitializationSettings(android: androidInit, iOS: iosInit),
       onDidReceiveNotificationResponse: (NotificationResponse response) {
         if (response.payload != null && response.payload!.isNotEmpty) {
-          final data = jsonDecode(response.payload!) as Map<String, dynamic>;
-          _dispatchRoute(data);
+          try {
+            final data = jsonDecode(response.payload!) as Map<String, dynamic>;
+            _dispatchRoute(data);
+          } catch (e) {
+            debugPrint('Failed decoding local notification payload: $e');
+          }
         }
       },
     );
 
     await _localNotifications
         .resolvePlatformSpecificImplementation<
-        AndroidFlutterLocalNotificationsPlugin>()
+            AndroidFlutterLocalNotificationsPlugin>()
         ?.createNotificationChannel(_careChannel);
+
+    // Capture cold-start tap from a local fallback notification if present
+    final launchDetails =
+        await _localNotifications.getNotificationAppLaunchDetails();
+    final launchPayload = launchDetails?.notificationResponse?.payload;
+    if (launchDetails?.didNotificationLaunchApp == true &&
+        launchPayload != null &&
+        launchPayload.isNotEmpty) {
+      try {
+        final data = jsonDecode(launchPayload) as Map<String, dynamic>;
+        _queuePendingDeepLink(data);
+      } catch (e) {
+        debugPrint('Failed decoding launch notification payload: $e');
+      }
+    }
 
     // 3. Foreground FCM -> show local heads-up banner
     FirebaseMessaging.onMessage.listen((RemoteMessage message) {
@@ -92,10 +116,10 @@ class NotificationService {
       _dispatchRoute(message.data);
     });
 
-    // 5. Terminated state tap -> deep-link
+    // 5. Terminated state tap -> buffer until MaterialApp / rootNavigatorKey mounts
     final initialMessage = await _fcm.getInitialMessage();
     if (initialMessage != null) {
-      _dispatchRoute(initialMessage.data);
+      _queuePendingDeepLink(initialMessage.data);
     }
 
     // 6. Keep backend synced whenever Firebase rotates the device token
@@ -108,25 +132,68 @@ class NotificationService {
     });
   }
 
-  /// Call immediately after POST /auth/login succeeds
+  /// Marks the Navigator as mounted and executes any buffered cold-start deep link.
+  Future<void> consumePendingInitialDeepLink() async {
+    _isRouterReady = true;
+    final pending = _pendingInitialDeepLink;
+    _pendingInitialDeepLink = null;
+    if (pending != null && _onDeepLink != null) {
+      await _onDeepLink!(pending.plantId, pending.actionType);
+    }
+  }
+
   /// Call immediately after POST /auth/login succeeds
   Future<void> syncTokenAfterLogin() async {
     final token = await _fcm.getToken();
-    debugPrint('FCM Device Token: $token'); // Temporary: remove before production release
     if (token != null && token.isNotEmpty) {
       await ApiClient().registerFcmToken(token);
     }
   }
 
+  void _queuePendingDeepLink(Map<String, dynamic> data) {
+    final plantId = data['plant_id']?.toString();
+    final actionType = data['action_type']?.toString().toUpperCase();
+    if (plantId == null ||
+        plantId.isEmpty ||
+        actionType == null ||
+        actionType.isEmpty) {
+      return;
+    }
+    _pendingInitialDeepLink = (plantId: plantId, actionType: actionType);
+  }
+
   void _dispatchRoute(Map<String, dynamic> data) {
     final plantId = data['plant_id']?.toString();
     final actionType = data['action_type']?.toString().toUpperCase();
-    if (plantId == null || actionType == null || _onDeepLink == null) return;
+    if (plantId == null ||
+        plantId.isEmpty ||
+        actionType == null ||
+        actionType.isEmpty ||
+        _onDeepLink == null) {
+      return;
+    }
+
+    if (!_isRouterReady) {
+      _pendingInitialDeepLink = (plantId: plantId, actionType: actionType);
+      return;
+    }
+
     _onDeepLink!(plantId, actionType);
   }
 
   /// Deterministic per-plant local fallback alarms (prevents ID collisions)
-  Future<void> schedulePlantFallbackAlarms(PlantScheduleData plant) async {
+  /// Respects persisted user notification toggles (`remind_watering`, `remind_recovery`).
+  Future<void> schedulePlantFallbackAlarms(
+    PlantScheduleData plant, {
+    bool? remindWatering,
+    bool? remindRecovery,
+  }) async {
+    final prefs = await SharedPreferences.getInstance();
+    final bool allowWatering =
+        remindWatering ?? (prefs.getBool('remind_watering') ?? true);
+    final bool allowRecovery =
+        remindRecovery ?? (prefs.getBool('remind_recovery') ?? true);
+
     final int baseId = plant.plantId.hashCode.abs() % 100000;
 
     // Cancel stale alarms for this plant before rescheduling
@@ -134,15 +201,19 @@ class NotificationService {
     await _localNotifications.cancel(id: baseId + 2);
     await _localNotifications.cancel(id: baseId + 3);
 
-    await _scheduleSingle(
-      id: baseId + 1,
-      when: plant.nextWaterDate,
-      title: 'Watering Due: ${plant.name}',
-      body: 'Time to hydrate ${plant.name}. Tap to view watering instructions.',
-      plantId: plant.plantId,
-      actionType: 'WATER',
-    );
+    // 1. Watering alarm (baseId + 1): cancel-only if watering reminders are muted
+    if (allowWatering) {
+      await _scheduleSingle(
+        id: baseId + 1,
+        when: plant.nextWaterDate,
+        title: 'Watering Due: ${plant.name}',
+        body: 'Time to hydrate ${plant.name}. Tap to view watering instructions.',
+        plantId: plant.plantId,
+        actionType: 'WATER',
+      );
+    }
 
+    // 2. Nutrition alarm (baseId + 2)
     await _scheduleSingle(
       id: baseId + 2,
       when: plant.nextNutritionDate,
@@ -152,16 +223,21 @@ class NotificationService {
       actionType: 'NUTRITION',
     );
 
-    await _scheduleSingle(
-      id: baseId + 3,
-      when: plant.nextCheckupDate,
-      title: plant.healthStatus == 'Recovering'
-          ? 'Recovery Checkup: ${plant.name}'
-          : 'Health Checkup: ${plant.name}',
-      body: 'Snap a quick leaf photo so AI can track ${plant.name}\'s health.',
-      plantId: plant.plantId,
-      actionType: 'CHECKUP',
-    );
+    // 3. Checkup / Recovery alarm (baseId + 3): skip accelerated 3-day recovery checkup when muted
+    final bool isRecovering =
+        plant.healthStatus.toLowerCase() == 'recovering';
+    if (!isRecovering || allowRecovery) {
+      await _scheduleSingle(
+        id: baseId + 3,
+        when: plant.nextCheckupDate,
+        title: isRecovering
+            ? 'Recovery Checkup: ${plant.name}'
+            : 'Health Checkup: ${plant.name}',
+        body: 'Snap a quick leaf photo so AI can track ${plant.name}\'s health.',
+        plantId: plant.plantId,
+        actionType: 'CHECKUP',
+      );
+    }
   }
 
   Future<void> _scheduleSingle({
