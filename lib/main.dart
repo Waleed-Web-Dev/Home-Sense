@@ -772,7 +772,7 @@ class _AuthScreenState extends State<AuthScreen> {
       if (mounted) {
         widget.app.signIn(_email.text.trim());
       }
-    } on DioException catch (e) {
+    } on DioException catch (e, st) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -783,6 +783,15 @@ class _AuthScreenState extends State<AuthScreen> {
         );
       }
 
+      debugPrint('DIO ERROR TYPE: ${e.type}');
+      debugPrint('DIO URL: ${e.requestOptions.uri}');
+      debugPrint('DIO MESSAGE: ${e.message}');
+      debugPrint('DIO ERROR: ${e.error}');
+      debugPrint('STACK: $st');
+
+    }catch (e, st) {
+      debugPrint('NON-DIO ERROR: $e');
+      debugPrint('STACK: $st');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
