@@ -3,10 +3,10 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
-import 'package:light_sensor/light_sensor.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// Represents a resolved GPS fix, either freshly sampled or restored from cache.
@@ -182,6 +182,10 @@ class WeatherTelemetry {
 class TelemetryService {
   TelemetryService._();
   static final TelemetryService instance = TelemetryService._();
+  static const MethodChannel _lightMethodChannel =
+  MethodChannel('com.floratwin/light_sensor_methods');
+  static const EventChannel _lightEventChannel =
+  EventChannel('com.floratwin/light_sensor_stream');
 
   static const String _openWeatherApiKey = String.fromEnvironment(
     'OWM_API_KEY',
@@ -315,62 +319,119 @@ class TelemetryService {
     required double lat,
     required double lon,
   }) async {
-    if (!hasConfiguredWeatherApiKey) {
-      debugPrint(
-        'TelemetryService: OWM_API_KEY not configured. '
-        'Pass --dart-define=OWM_API_KEY=<key> to enable live weather.',
-      );
+    if (_openWeatherApiKey.isEmpty ||
+        _openWeatherApiKey == 'YOUR_OPENWEATHERMAP_API_KEY') {
+      debugPrint('TelemetryService: OWM_API_KEY not configured.');
       return null;
     }
 
-    final uri = Uri.parse(
+    final weatherUri = Uri.parse(
       'https://api.openweathermap.org/data/2.5/weather'
-      '?lat=$lat&lon=$lon&units=metric&appid=$_openWeatherApiKey',
+          '?lat=$lat&lon=$lon&units=metric&appid=$_openWeatherApiKey',
     );
 
     try {
-      final response = await http.get(uri).timeout(const Duration(seconds: 10));
-      if (response.statusCode != 200) {
-        debugPrint(
-          'TelemetryService: OpenWeatherMap HTTP ${response.statusCode}: ${response.body}',
-        );
+      // Run weather lookup and reverse geocoding in parallel
+      final results = await Future.wait([
+        http.get(weatherUri).timeout(const Duration(seconds: 10)),
+        _resolveCityName(lat: lat, lon: lon),
+      ]);
+
+      final res = results[0] as http.Response;
+      final resolvedCity = results[1] as String?;
+
+      if (res.statusCode != 200) {
+        debugPrint('TelemetryService: OWM error ${res.statusCode}: ${res.body}');
         return null;
       }
 
-      final decoded = jsonDecode(response.body);
-      if (decoded is! Map<String, dynamic>) return null;
-      return WeatherTelemetry.fromOpenWeatherJson(decoded);
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      final main = data['main'] as Map<String, dynamic>;
+      final clouds = data['clouds'] as Map<String, dynamic>? ?? {};
+      final sys = data['sys'] as Map<String, dynamic>? ?? {};
+      final weatherList = data['weather'] as List<dynamic>? ?? [];
+      final weatherDesc = weatherList.isNotEmpty
+          ? (weatherList.first['description'] ?? 'Clear').toString()
+          : 'Clear';
+
+      final sunriseSec = (sys['sunrise'] as num?)?.toInt() ?? 0;
+      final sunsetSec = (sys['sunset'] as num?)?.toInt() ?? 0;
+
+      return WeatherTelemetry(
+        tempCelsius: (main['temp'] as num).toDouble(),
+        humidityPercent: (main['humidity'] as num).toInt(),
+        cloudCoverPercent: (clouds['all'] as num?)?.toInt() ?? 0,
+        conditionSummary: weatherDesc,
+        // Uses "Islamabad" from /geo/1.0/reverse instead of "Allahabad" station name
+        cityName: resolvedCity ?? (data['name'] ?? 'Local Station').toString(),
+        sunrise: sunriseSec > 0
+            ? DateTime.fromMillisecondsSinceEpoch(sunriseSec * 1000)
+            : DateTime.now().copyWith(hour: 6, minute: 30),
+        sunset: sunsetSec > 0
+            ? DateTime.fromMillisecondsSinceEpoch(sunsetSec * 1000)
+            : DateTime.now().copyWith(hour: 18, minute: 30),
+      );
     } catch (e) {
-      debugPrint('TelemetryService: Failed fetching live weather: $e');
+      debugPrint('TelemetryService: Live weather error ($e)');
       return null;
     }
+  }
+
+  /// Resolves administrative city name (e.g., "Islamabad") instead of raw weather station names
+  Future<String?> _resolveCityName({
+    required double lat,
+    required double lon,
+  }) async {
+    if (_openWeatherApiKey.isEmpty ||
+        _openWeatherApiKey == 'YOUR_OPENWEATHERMAP_API_KEY') {
+      return null;
+    }
+
+    final geoUri = Uri.parse(
+      'https://api.openweathermap.org/geo/1.0/reverse'
+          '?lat=$lat&lon=$lon&limit=1&appid=$_openWeatherApiKey',
+    );
+
+    try {
+      final res = await http.get(geoUri).timeout(const Duration(seconds: 6));
+      if (res.statusCode == 200) {
+        final list = jsonDecode(res.body) as List<dynamic>;
+        if (list.isNotEmpty) {
+          final place = list.first as Map<String, dynamic>;
+          final name = place['name']?.toString().trim();
+          if (name != null && name.isNotEmpty) {
+            return name;
+          }
+        }
+      }
+    } catch (e) {
+      debugPrint('TelemetryService: Reverse geocoding fallback ($e)');
+    }
+    return null;
   }
 
   /// Safely checks whether an Android hardware ambient light sensor is present.
   Future<bool> hasAmbientLightSensor() async {
-    if (kIsWeb || !Platform.isAndroid) {
-      return false;
-    }
+    if (kIsWeb || !Platform.isAndroid) return false;
     try {
-      return await LightSensor.hasSensor();
-    } catch (e) {
-      debugPrint('TelemetryService: LightSensor.hasSensor() failed: $e');
+      final result = await _lightMethodChannel.invokeMethod<bool>('hasSensor');
+      return result ?? false;
+    } catch (_) {
       return false;
     }
   }
 
+
   /// Returns a live stream of integer Lux readings on Android devices, or an
   /// empty stream on iOS, Web, and Desktop platforms.
+
   Stream<int> ambientLuxStream() {
     if (kIsWeb || !Platform.isAndroid) {
       return const Stream<int>.empty();
     }
-    try {
-      return LightSensor.luxStream();
-    } catch (e) {
-      debugPrint('TelemetryService: LightSensor.luxStream() failed: $e');
-      return const Stream<int>.empty();
-    }
+    return _lightEventChannel
+        .receiveBroadcastStream()
+        .map((event) => (event as num).toInt());
   }
 
   /// Computes a normalized solar elevation factor in `[0.0, 1.0]` using

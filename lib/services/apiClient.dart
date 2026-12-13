@@ -113,26 +113,97 @@ class ApiClient {
     final String? token =
     data is Map ? (data['access_token'] ?? data['token']) : null;
 
+
     if (token != null) {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString('jwt_token', token);
       await prefs.setString('user_email', email);
 
-      // Track whether the user already has a saved home location
+      // Hydrate onboarding & household safety state from login response (or /auth/me)
+      Map<String, dynamic>? userMap;
+      if (data is Map && data['user'] is Map) {
+        userMap = Map<String, dynamic>.from(data['user']);
+      } else if (!isRegister) {
+        userMap = await fetchCurrentUser();
+      }
+
       if (isRegister) {
         await prefs.setBool('has_home_location', false);
-      } else if (data is Map && data['user'] is Map) {
-        final hasLoc = data['user']['gps_lat'] != null;
+        await prefs.setBool('onboarding_complete', false);
+      } else if (userMap != null) {
+        final double? lat = (userMap['gps_lat'] as num?)?.toDouble();
+        final double? lon = (userMap['gps_lon'] as num?)?.toDouble();
+        final String? city = userMap['city_name']?.toString();
+        final bool pets = userMap['has_pets'] == true;
+        final bool children = userMap['has_children'] == true;
+        final bool hasLoc = lat != null && lon != null;
+
         await prefs.setBool('has_home_location', hasLoc);
+        await prefs.setBool('onboarding_complete', hasLoc);
+        await prefs.setBool('has_pets', pets);
+        await prefs.setBool('has_children', children);
+        if (lat != null) await prefs.setDouble('cached_lat', lat);
+        if (lon != null) await prefs.setDouble('cached_lon', lon);
+        if (city != null && city.isNotEmpty) {
+          await prefs.setString('cached_city', city);
+        }
       }
 
       return token;
     }
 
     if (isRegister) {
-      return authenticate(fullName:fullName,email: email, password: password, isRegister: false);
+      return authenticate(
+        email: email,
+        password: password,
+        isRegister: false,
+        fullName: fullName,
+      );
     }
     return '';
+  }
+
+  Future<Map<String, dynamic>> updateOnboardingProfile({
+    required double? gpsLat,
+    required double? gpsLon,
+    required String? cityName,
+    required bool hasPets,
+    required bool hasChildren,
+  }) async {
+    final Response response = await dio.patch(
+      '/auth/onboarding',
+      data: {
+        'gps_lat': gpsLat,
+        'gps_lon': gpsLon,
+        'city_name': cityName,
+        'has_pets': hasPets,
+        'has_children': hasChildren,
+      },
+      options: await _authHeaders(),
+    );
+
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('has_home_location', gpsLat != null && gpsLon != null);
+    await prefs.setBool('onboarding_complete', true);
+    await prefs.setBool('has_pets', hasPets);
+    await prefs.setBool('has_children', hasChildren);
+    if (gpsLat != null) await prefs.setDouble('cached_lat', gpsLat);
+    if (gpsLon != null) await prefs.setDouble('cached_lon', gpsLon);
+    if (cityName != null) await prefs.setString('cached_city', cityName);
+
+    return Map<String, dynamic>.from(response.data);
+  }
+
+  Future<Map<String, dynamic>?> fetchCurrentUser() async {
+    try {
+      final Response response = await dio.get(
+        '/auth/me',
+        options: await _authHeaders(),
+      );
+      return Map<String, dynamic>.from(response.data);
+    } catch (_) {
+      return null;
+    }
   }
 
 
@@ -288,6 +359,26 @@ class ApiClient {
       options: await _authHeaders(),
     );
     return PlantScheduleData.fromJson(Map<String, dynamic>.from(response.data));
+  }
+
+  /// POST /plants/{plant_id}/complete-task
+  Future<PlantScheduleData> completeCareTask({
+    required String plantId,
+    required String actionType, // 'WATER' | 'NUTRITION'
+    String? notes,
+  }) async {
+    final Response response = await dio.post(
+      '/plants/$plantId/complete-task',
+      data: {
+        'action_type': actionType.toUpperCase(),
+        if (notes != null) 'notes': notes,
+      },
+      options: await _authHeaders(),
+    );
+
+    return PlantScheduleData.fromJson(
+      Map<String, dynamic>.from(response.data),
+    );
   }
 }
 

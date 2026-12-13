@@ -24,6 +24,7 @@ import 'package:homesense/services/notification_service.dart';
 import 'package:homesense/services/telemetry_service.dart';
 import 'package:image/image.dart' as img_lib;
 import 'package:image_picker/image_picker.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 
 Future<void> main() async{
@@ -34,6 +35,8 @@ Future<void> main() async{
   await NotificationService.instance.initialize(
     onDeepLink: _handleNotificationRoute,
   );
+
+  await globalAppState.hydrateFromStorage();
 
   runApp(const FloraTwinApp());
 
@@ -382,6 +385,28 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> hydrateFromStorage() async {
+    final prefs = await SharedPreferences.getInstance();
+    final token = prefs.getString('jwt_token');
+    if (token == null || token.isEmpty) return;
+
+    signedIn = true;
+    email = prefs.getString('user_email') ?? '';
+    onboarded = prefs.getBool('onboarding_complete') ?? false;
+    hasPets = prefs.getBool('has_pets') ?? false;
+    hasKids = prefs.getBool('has_children') ?? false;
+
+    final savedLat = prefs.getDouble('cached_lat');
+    final savedLon = prefs.getDouble('cached_lon');
+    if (savedLat != null && savedLon != null) {
+      latitude = savedLat;
+      longitude = savedLon;
+      locationGranted = true;
+    }
+
+    notifyListeners();
+  }
+
   /// Synchronizes live GPS coordinates (with SharedPreferences cache fallback)
   /// and fetches OpenWeatherMap telemetry to dynamically recalculate care
   /// task rationales and microclimate relocation alerts.
@@ -621,12 +646,14 @@ class AppState extends ChangeNotifier {
   Future<void> loadUserPlants() async {
     try {
       final plantsData = await ApiClient().fetchMyPlants();
-      debugPrint('🌱 [LOAD PLANTS] Raw count from backend: ${plantsData.length}');
+      final parsed =
+      plantsData.map((json) => _plantFromBackendJson(json)).toList();
 
-      final parsed = plantsData.map((json) => _plantFromBackendJson(json)).toList();
-      plants.clear();
-      plants.addAll(parsed);
-      debugPrint('🌱 [LOAD PLANTS] Parsed plants in AppState: ${plants.length}');
+      plants
+        ..clear()
+        ..addAll(parsed);
+
+      _rebuildTasksFromBackend(plantsData);
       notifyListeners();
     } catch (e, stack) {
       debugPrint('❌ [LOAD PLANTS CRASH] $e');
@@ -634,6 +661,60 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  void _rebuildTasksFromBackend(List<dynamic> rawPlants) {
+    final now = DateTime.now();
+    final upcomingCutoff = now.add(const Duration(hours: 24));
+    List<CareTask> liveTasks = [];
+
+    for (final raw in rawPlants) {
+      final map = Map<String, dynamic>.from(raw);
+      final schedule = PlantScheduleData.fromJson(map);
+      final nickname = (map['nickname'] ?? schedule.name).toString();
+
+      // 1. Watering task (due now or within next 24h)
+      if (schedule.nextWaterDate != null &&
+          schedule.nextWaterDate!.isBefore(upcomingCutoff)) {
+        final overdue = schedule.nextWaterDate!.isBefore(now);
+        liveTasks.add(
+          CareTask(
+            id: '${schedule.plantId}_water',
+            plantId: schedule.plantId,
+            plantName: nickname,
+            action: 'Water',
+            amount: overdue ? 'Due now' : 'Due today',
+            icon: Icons.water_drop_rounded,
+            category: 'watering',
+            why: liveWeather?.buildCareRationale() ??
+                'Scheduled from your plant\'s live moisture cycle.',
+            nextAfter: 'Recalculating next watering date...',
+          ),
+        );
+      }
+
+      // 2. Nutrition task (due now or within next 24h)
+      if (schedule.nextNutritionDate != null &&
+          schedule.nextNutritionDate!.isBefore(upcomingCutoff)) {
+        liveTasks.add(
+          CareTask(
+            id: '${schedule.plantId}_nutrition',
+            plantId: schedule.plantId,
+            plantName: nickname,
+            action: 'Feed liquid fertiliser',
+            amount: (liveWeather != null && liveWeather!.photoperiodHours < 11.0)
+                ? 'Half strength'
+                : 'Standard dose',
+            icon: Icons.spa_rounded,
+            category: 'nutrition',
+            why: liveWeather?.buildCareRationale(isNutrition: true) ??
+                'Scheduled from your plant\'s live nutrition cycle.',
+            nextAfter: 'Recalculating next feeding date...',
+          ),
+        );
+      }
+    }
+
+    tasks = liveTasks;
+  }
   // 3. Helper to convert FastAPI UserPlant JSON into your existing `Plant(...)` model
   Plant _plantFromBackendJson(Map<String, dynamic> json) {
     final backendName = (json['common_name'] ?? '').toString().toLowerCase();
@@ -676,7 +757,7 @@ class AppState extends ChangeNotifier {
   //----------------------made changes above-------------
 
 
-  late final List<CareTask> tasks = [
+  late List<CareTask> tasks = [
     CareTask(
       id: 't1',
       plantId: 'p1',
@@ -728,9 +809,27 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  void signOut() {
+  Future<void> signOut() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('jwt_token');
+    await prefs.remove('user_email');
+    await prefs.remove('onboarding_complete');
+    await prefs.remove('has_home_location');
+    await prefs.remove('cached_lat');
+    await prefs.remove('cached_lon');
+    await prefs.remove('cached_city');
+    await prefs.remove('has_pets');
+    await prefs.remove('has_children');
+
     signedIn = false;
     onboarded = false;
+    email = '';
+    latitude = null;
+    longitude = null;
+    locationGranted = false;
+    hasPets = false;
+    hasKids = false;
+    plants.clear();
     notifyListeners();
   }
 
@@ -739,13 +838,54 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  void setSafety({bool? pets, bool? kids}) {
-    hasPets = pets ?? hasPets;
-    hasKids = kids ?? hasKids;
+
+
+
+  Future<void> setSafety({bool? pets, bool? kids}) async {
+    if (pets != null) hasPets = pets;
+    if (kids != null) hasKids = kids;
     notifyListeners();
+
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('has_pets', hasPets);
+    await prefs.setBool('has_children', hasKids);
+
+    if (onboarded) {
+      try {
+        await ApiClient().updateOnboardingProfile(
+          gpsLat: latitude,
+          gpsLon: longitude,
+          cityName: liveWeather?.cityName,
+          hasPets: hasPets,
+          hasChildren: hasKids,
+        );
+      } catch (e) {
+        debugPrint('Failed to sync safety update: $e');
+      }
+    }
   }
 
-  void finishOnboarding() {
+  Future<void> finishOnboarding() async {
+    try {
+      await ApiClient().updateOnboardingProfile(
+        gpsLat: latitude,
+        gpsLon: longitude,
+        cityName: liveWeather?.cityName,
+        hasPets: hasPets,
+        hasChildren: hasKids,
+      );
+    } catch (e) {
+      debugPrint('Failed to sync onboarding to backend: $e');
+    }
+
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('onboarding_complete', true);
+    await prefs.setBool('has_home_location', latitude != null && longitude != null);
+    await prefs.setBool('has_pets', hasPets);
+    await prefs.setBool('has_children', hasKids);
+    if (latitude != null) await prefs.setDouble('cached_lat', latitude!);
+    if (longitude != null) await prefs.setDouble('cached_lon', longitude!);
+
     onboarded = true;
     notifyListeners();
   }
@@ -756,14 +896,44 @@ class AppState extends ChangeNotifier {
   }
 
   /// Closed loop: log the task, then the engine reschedules from the forecast.
-  String completeTask(CareTask t) {
+  Future<String> completeTask(CareTask t) async {
     t.done = true;
-    final idx = plants.indexWhere((p) => p.id == t.plantId);
-    if (idx != -1) {
-      plants[idx].history.insert(0, 'Today: ${t.action} (${t.amount})');
-    }
     notifyListeners();
-    return t.nextAfter;
+
+    final actionType = t.category == 'nutrition' ? 'NUTRITION' : 'WATER';
+
+    try {
+      final updated = await ApiClient().completeCareTask(
+        plantId: t.plantId,
+        actionType: actionType,
+        notes: '${t.action} (${t.amount})',
+      );
+
+      // Update local plant history
+      final idx = plants.indexWhere((p) => p.id == t.plantId);
+      if (idx != -1) {
+        plants[idx].history.insert(0, 'Today: ${t.action} (${t.amount})');
+      }
+
+      // Reschedule local offline fallback alarms with the new server dates
+      await NotificationService.instance.schedulePlantFallbackAlarms(updated);
+
+      notifyListeners();
+
+      final nextDate =
+      actionType == 'NUTRITION' ? updated.nextNutritionDate : updated.nextWaterDate;
+      if (nextDate != null) {
+        final days = nextDate.difference(DateTime.now()).inDays.clamp(1, 365);
+        return 'Saved! Next ${actionType.toLowerCase()} scheduled in $days days.';
+      }
+      return 'Task synced with server.';
+    } catch (e) {
+      // Roll back optimistic state if network/server failed
+      t.done = false;
+      notifyListeners();
+      debugPrint('Failed to sync task completion: $e');
+      return 'Could not sync with server. Please try again.';
+    }
   }
 
   void addPlant(Species s, String nick, double h, double pot, String spot, String id) {
@@ -1007,7 +1177,7 @@ class Root extends StatefulWidget {
 }
 
 class _RootState extends State<Root> {
-  final app = AppState();
+  final app = globalAppState;
 
   @override
   void dispose() {
@@ -1066,12 +1236,25 @@ class _AuthScreenState extends State<AuthScreen> {
         fullName: _register ? _name.text.trim() : '',
       );
 
-      if(token.isNotEmpty){
+      // if(token.isNotEmpty){
+      //   await globalAppState.hydrateFromStorage();
+      //   await NotificationService.instance.syncTokenAfterLogin();
+      //
+      //   final plants = await ApiClient().fetchMyPlants();
+      //   for(final p in plants){
+      //     PlantScheduleData pmap = PlantScheduleData.fromJson(p);
+      //     await NotificationService.instance.schedulePlantFallbackAlarms(pmap);
+      //   }
+      // }
+
+      if (token.isNotEmpty) {
+        await widget.app.hydrateFromStorage();
+        await widget.app.loadUserPlants();
         await NotificationService.instance.syncTokenAfterLogin();
 
         final plants = await ApiClient().fetchMyPlants();
-        for(final p in plants){
-          PlantScheduleData pmap = PlantScheduleData.fromJson(p);
+        for (final p in plants) {
+          final pmap = PlantScheduleData.fromJson(p);
           await NotificationService.instance.schedulePlantFallbackAlarms(pmap);
         }
       }
@@ -1701,6 +1884,7 @@ class _TaskCard extends StatefulWidget {
 
 class _TaskCardState extends State<_TaskCard> {
   bool open = false;
+  bool _submitting = false;
 
   @override
   Widget build(BuildContext context) {
@@ -1716,35 +1900,67 @@ class _TaskCardState extends State<_TaskCard> {
             Row(children: [
               Container(
                 padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(color: C.sage, borderRadius: BorderRadius.circular(14)),
+                decoration: BoxDecoration(
+                    color: C.sage, borderRadius: BorderRadius.circular(14)),
                 child: Icon(task.icon, color: C.fern, size: 22),
               ),
               const SizedBox(width: 12),
               Expanded(
-                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Text(task.action, style: TextStyle(fontWeight: FontWeight.w800, decoration: task.done ? TextDecoration.lineThrough : null)),
-                  Text('${task.plantName} · ${task.amount}', style: const TextStyle(color: C.muted, fontSize: 13)),
-                ]),
+                child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(task.action,
+                          style: TextStyle(
+                              fontWeight: FontWeight.w800,
+                              decoration: task.done
+                                  ? TextDecoration.lineThrough
+                                  : null)),
+                      Text('${task.plantName} · ${task.amount}',
+                          style: const TextStyle(color: C.muted, fontSize: 13)),
+                    ]),
               ),
               IconButton.filledTonal(
-                onPressed: task.done ? null : () => toast(context, widget.app.completeTask(task)),
-                icon: Icon(task.done ? Icons.check_rounded : Icons.check),
-                style: IconButton.styleFrom(backgroundColor: task.done ? C.moss : C.sage, foregroundColor: task.done ? Colors.white : C.fern),
+                onPressed: (task.done || _submitting)
+                    ? null
+                    : () async {
+                  setState(() => _submitting = true);
+                  final msg = await widget.app.completeTask(task);
+                  if (!context.mounted) return;
+                  setState(() => _submitting = false);
+                  toast(context, msg, error: !task.done);
+                },
+                icon: _submitting
+                    ? const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+                    : Icon(task.done ? Icons.check_rounded : Icons.check),
+                style: IconButton.styleFrom(
+                  backgroundColor: task.done ? C.moss : C.sage,
+                  foregroundColor: task.done ? Colors.white : C.fern,
+                ),
               ),
             ]),
             AnimatedCrossFade(
               duration: const Duration(milliseconds: 220),
-              crossFadeState: open ? CrossFadeState.showSecond : CrossFadeState.showFirst,
+              crossFadeState:
+              open ? CrossFadeState.showSecond : CrossFadeState.showFirst,
               firstChild: const SizedBox(width: double.infinity),
               secondChild: Padding(
                 padding: const EdgeInsets.only(top: 12),
                 child: Container(
                   padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(color: C.mist, borderRadius: BorderRadius.circular(12)),
-                  child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                    const Icon(Icons.lightbulb_outline, size: 18, color: C.amber),
+                  decoration: BoxDecoration(
+                      color: C.mist, borderRadius: BorderRadius.circular(12)),
+                  child:
+                  Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    const Icon(Icons.lightbulb_outline,
+                        size: 18, color: C.amber),
                     const SizedBox(width: 8),
-                    Expanded(child: Text(task.why, style: const TextStyle(fontSize: 13, height: 1.35))),
+                    Expanded(
+                        child: Text(task.why,
+                            style: const TextStyle(fontSize: 13, height: 1.35))),
                   ]),
                 ),
               ),
@@ -1755,7 +1971,6 @@ class _TaskCardState extends State<_TaskCard> {
     );
   }
 }
-
 // ============================================================================
 // PLANTS TAB + DETAIL
 // ============================================================================
