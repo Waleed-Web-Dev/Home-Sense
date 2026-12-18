@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:homesense/services/secure_token_storage.dart';
 
 /// Represents a resolved GPS fix, either freshly sampled or restored from cache.
 class GeoCoordinates {
@@ -187,19 +188,21 @@ class TelemetryService {
   static const EventChannel _lightEventChannel =
   EventChannel('com.floratwin/light_sensor_stream');
 
-  static const String _openWeatherApiKey = String.fromEnvironment(
-    'OWM_API_KEY',
-    defaultValue: 'YOUR_OPENWEATHERMAP_API_KEY',
-  );
+  // static const String _openWeatherApiKey = String.fromEnvironment(
+  //   'OWM_API_KEY',
+  //   defaultValue: 'YOUR_OPENWEATHERMAP_API_KEY',
+  // );
+
+  static const String _apiBaseUrl = 'http://10.202.35.200:8000';
 
   static const String _cachedLatKey = 'cached_lat';
   static const String _cachedLonKey = 'cached_lon';
   static const String _luxFactorKey = 'lux_calibration_factor';
   static const String _lastCalibratedLuxKey = 'last_calibrated_lux';
 
-  bool get hasConfiguredWeatherApiKey =>
-      _openWeatherApiKey.isNotEmpty &&
-      _openWeatherApiKey != 'YOUR_OPENWEATHERMAP_API_KEY';
+  // bool get hasConfiguredWeatherApiKey =>
+  //     _openWeatherApiKey.isNotEmpty &&
+  //     _openWeatherApiKey != 'YOUR_OPENWEATHERMAP_API_KEY';
 
   /// Fetches live device GPS coordinates with a 10-second timeout, persists
   /// them to `SharedPreferences`, and falls back to cached coordinates if GPS
@@ -312,88 +315,91 @@ class TelemetryService {
     }
   }
 
+  Future<Map<String, String>> _authHeaders() async {
+    // final prefs = await SharedPreferences.getInstance();
+    // final token = prefs.getString('access_token') ?? prefs.getString('jwt_token');
+    final token = await SecureTokenStorage.getToken();
+    return {
+      'Accept': 'application/json',
+      if (token != null && token.isNotEmpty) 'Authorization': 'Bearer $token',
+    };
+  }
+
   /// Calls OpenWeatherMap Current Weather API for the given coordinates.
   /// Pass your key at build/run time via:
   /// `flutter run --dart-define=OWM_API_KEY=your_key_here`
+  /// Calls your FastAPI `/weather/current` and `/weather/reverse-geocode` proxy endpoints.
   Future<WeatherTelemetry?> fetchLiveWeather({
     required double lat,
     required double lon,
   }) async {
-    if (_openWeatherApiKey.isEmpty ||
-        _openWeatherApiKey == 'YOUR_OPENWEATHERMAP_API_KEY') {
-      debugPrint('TelemetryService: OWM_API_KEY not configured.');
+    final headers = await _authHeaders();
+    if (!headers.containsKey('Authorization')) {
+      debugPrint('TelemetryService: Missing auth token for weather proxy.');
       return null;
     }
 
-    final weatherUri = Uri.parse(
-      'https://api.openweathermap.org/data/2.5/weather'
-          '?lat=$lat&lon=$lon&units=metric&appid=$_openWeatherApiKey',
+    final weatherUri = Uri.parse('$_apiBaseUrl/weather/current').replace(
+      queryParameters: {
+        'lat': lat.toString(),
+        'lon': lon.toString(),
+        'units': 'metric',
+      },
     );
 
     try {
-      // Run weather lookup and reverse geocoding in parallel
       final results = await Future.wait([
-        http.get(weatherUri).timeout(const Duration(seconds: 10)),
-        _resolveCityName(lat: lat, lon: lon),
+        http.get(weatherUri, headers: headers).timeout(const Duration(seconds: 10)),
+        _resolveCityName(lat: lat, lon: lon, headers: headers),
       ]);
 
       final res = results[0] as http.Response;
       final resolvedCity = results[1] as String?;
 
       if (res.statusCode != 200) {
-        debugPrint('TelemetryService: OWM error ${res.statusCode}: ${res.body}');
+        debugPrint('TelemetryService: Weather proxy error ${res.statusCode}: ${res.body}');
         return null;
       }
 
       final data = jsonDecode(res.body) as Map<String, dynamic>;
-      final main = data['main'] as Map<String, dynamic>;
-      final clouds = data['clouds'] as Map<String, dynamic>? ?? {};
-      final sys = data['sys'] as Map<String, dynamic>? ?? {};
-      final weatherList = data['weather'] as List<dynamic>? ?? [];
-      final weatherDesc = weatherList.isNotEmpty
-          ? (weatherList.first['description'] ?? 'Clear').toString()
-          : 'Clear';
+      final parsed = WeatherTelemetry.fromOpenWeatherJson(data);
 
-      final sunriseSec = (sys['sunrise'] as num?)?.toInt() ?? 0;
-      final sunsetSec = (sys['sunset'] as num?)?.toInt() ?? 0;
+      // Override station name with reverse-geocoded city name if available
+      if (resolvedCity != null && resolvedCity.isNotEmpty) {
+        return WeatherTelemetry(
+          tempCelsius: parsed.tempCelsius,
+          humidityPercent: parsed.humidityPercent,
+          cloudCoverPercent: parsed.cloudCoverPercent,
+          conditionSummary: parsed.conditionSummary,
+          cityName: resolvedCity,
+          sunrise: parsed.sunrise,
+          sunset: parsed.sunset,
+        );
+      }
 
-      return WeatherTelemetry(
-        tempCelsius: (main['temp'] as num).toDouble(),
-        humidityPercent: (main['humidity'] as num).toInt(),
-        cloudCoverPercent: (clouds['all'] as num?)?.toInt() ?? 0,
-        conditionSummary: weatherDesc,
-        // Uses "Islamabad" from /geo/1.0/reverse instead of "Allahabad" station name
-        cityName: resolvedCity ?? (data['name'] ?? 'Local Station').toString(),
-        sunrise: sunriseSec > 0
-            ? DateTime.fromMillisecondsSinceEpoch(sunriseSec * 1000)
-            : DateTime.now().copyWith(hour: 6, minute: 30),
-        sunset: sunsetSec > 0
-            ? DateTime.fromMillisecondsSinceEpoch(sunsetSec * 1000)
-            : DateTime.now().copyWith(hour: 18, minute: 30),
-      );
+      return parsed;
     } catch (e) {
       debugPrint('TelemetryService: Live weather error ($e)');
       return null;
     }
   }
 
-  /// Resolves administrative city name (e.g., "Islamabad") instead of raw weather station names
+  /// Resolves administrative city name via your FastAPI `/weather/reverse-geocode` proxy.
   Future<String?> _resolveCityName({
     required double lat,
     required double lon,
+    required Map<String, String> headers,
   }) async {
-    if (_openWeatherApiKey.isEmpty ||
-        _openWeatherApiKey == 'YOUR_OPENWEATHERMAP_API_KEY') {
-      return null;
-    }
-
-    final geoUri = Uri.parse(
-      'https://api.openweathermap.org/geo/1.0/reverse'
-          '?lat=$lat&lon=$lon&limit=1&appid=$_openWeatherApiKey',
+    final geoUri = Uri.parse('$_apiBaseUrl/weather/reverse-geocode').replace(
+      queryParameters: {
+        'lat': lat.toString(),
+        'lon': lon.toString(),
+        'limit': '1',
+      },
     );
 
     try {
-      final res = await http.get(geoUri).timeout(const Duration(seconds: 6));
+      final res = await http.get(geoUri, headers: headers).timeout(const Duration(seconds: 6));
       if (res.statusCode == 200) {
         final list = jsonDecode(res.body) as List<dynamic>;
         if (list.isNotEmpty) {

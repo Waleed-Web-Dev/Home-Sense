@@ -11,6 +11,8 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
+import 'services/secure_token_storage.dart';
+
 import 'package:dio/dio.dart';
 
 import 'package:camera/camera.dart';
@@ -29,6 +31,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await SecureTokenStorage.migrateFromSharedPreferences();
   await Firebase.initializeApp();
   FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
 
@@ -405,7 +408,8 @@ class AppState extends ChangeNotifier {
     remindSeasonal = prefs.getBool('remind_seasonal') ?? true;
     remindRecovery = prefs.getBool('remind_recovery') ?? true;
 
-    final token = prefs.getString('jwt_token');
+    //final token = prefs.getString('jwt_token');
+    final token = await SecureTokenStorage.getToken();
     if (token == null || token.isEmpty) {
       notifyListeners();
       return;
@@ -463,9 +467,7 @@ class AppState extends ChangeNotifier {
         liveWeather = weather;
         _updateCareTasksAndAlertsFromWeather(weather);
       } else {
-        telemetryError = TelemetryService.instance.hasConfiguredWeatherApiKey
-            ? 'GPS locked, but weather service could not be reached.'
-            : 'GPS locked. Provide OWM_API_KEY via --dart-define for live weather.';
+        telemetryError = 'GPS locked, but weather service could not be reached.';
       }
       return true;
     } catch (e) {
@@ -933,7 +935,7 @@ class AppState extends ChangeNotifier {
 
   Future<void> signOut() async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.remove('jwt_token');
+    //await prefs.remove('jwt_token');
     await prefs.remove('user_email');
     await prefs.remove('onboarding_complete');
     await prefs.remove('has_home_location');
@@ -945,6 +947,7 @@ class AppState extends ChangeNotifier {
     await prefs.remove('remind_watering');
     await prefs.remove('remind_seasonal');
     await prefs.remove('remind_recovery');
+    await SecureTokenStorage.clearToken();
 
     signedIn = false;
     onboarded = false;
