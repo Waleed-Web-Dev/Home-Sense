@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:homesense/location_helper.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'secure_token_storage.dart';
 
 
 class ApiClient {
@@ -21,7 +22,7 @@ class ApiClient {
       return 'http://127.0.0.1:8000';
     }
     // Replace with your laptop's IPv4 address from ipconfig:
-    return 'http://127.0.0.1:8000';
+    return 'http://10.202.35.200:8000';
   }
 
   ApiClient._internal() {
@@ -37,11 +38,17 @@ class ApiClient {
     dio.interceptors.add(
       InterceptorsWrapper(
         onRequest: (options, handler) async {
-          final prefs = await SharedPreferences.getInstance();
-          final token = prefs.getString('jwt_token');
+          // final prefs = await SharedPreferences.getInstance();
+          // final token = prefs.getString('jwt_token');
+          // if (token != null && token.isNotEmpty) {
+          //   options.headers['Authorization'] = 'Bearer $token';
+          // }
+
+          final token = await SecureTokenStorage.getToken();
           if (token != null && token.isNotEmpty) {
             options.headers['Authorization'] = 'Bearer $token';
           }
+
           return handler.next(options);
         },
         onError: (DioException e, handler) {
@@ -116,8 +123,10 @@ class ApiClient {
 
     if (token != null) {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString('jwt_token', token);
+      //await prefs.setString('jwt_token', token);
       await prefs.setString('user_email', email);
+
+      await SecureTokenStorage.saveToken(token);
 
       // Hydrate onboarding & household safety state from login response (or /auth/me)
       Map<String, dynamic>? userMap;
@@ -250,7 +259,8 @@ class ApiClient {
   // 2. PLANT IDENTIFICATION & INVENTORY ENDPOINTS
   Future<Options> _authHeaders() async {
     final prefs = await SharedPreferences.getInstance();
-    final token = prefs.getString('jwt_token');
+    //final token = prefs.getString('jwt_token');
+    final token = await SecureTokenStorage.getToken();
     return Options(
       headers: {
         if (token != null) 'Authorization': 'Bearer $token',
