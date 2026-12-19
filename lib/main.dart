@@ -22,6 +22,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:homesense/services/apiClient.dart';
+import 'package:homesense/services/mfa_widgets.dart';
 import 'package:homesense/services/notification_service.dart';
 import 'package:homesense/services/telemetry_service.dart';
 import 'package:image/image.dart' as img_lib;
@@ -1433,12 +1434,25 @@ class _AuthScreenState extends State<AuthScreen> {
     setState(() => _busy = true);
 
     try {
-      final token = await ApiClient().authenticate(
-        email: _email.text.trim(),
-        password: _pass.text,
-        isRegister: _register,
-        fullName: _register ? _name.text.trim() : '',
-      );
+      String token;
+      try {
+        token = await ApiClient().authenticate(
+          email: _email.text.trim(),
+          password: _pass.text,
+          isRegister: _register,
+          fullName: _register ? _name.text.trim() : '',
+        );
+      } on MfaRequiredException catch (mfa) {
+        // Password accepted; ask for the authenticator / backup code.
+        if (!mounted) return;
+        final code = await showMfaCodeDialog(context);
+        if (code == null) return; // cancelled
+        token = await ApiClient().verifyMfaLogin(
+          mfaToken: mfa.mfaToken,
+          code: code,
+          email: mfa.email,
+        );
+      }
 
       if (token.isNotEmpty) {
         await widget.app.hydrateFromStorage();
@@ -1560,7 +1574,16 @@ class _AuthScreenState extends State<AuthScreen> {
                           onPressed: () => setState(() => _hide = !_hide),
                         ),
                       ),
-                      validator: (v) => (v == null || v.length < 6) ? 'Use at least 6 characters' : null,
+                      validator: (v) {
+                        if (!_register) {
+                          return (v == null || v.isEmpty) ? 'Enter your password' : null;
+                        }
+                        if (v == null || v.length < 8) return 'Use at least 8 characters';
+                        if (!RegExp(r'[A-Za-z]').hasMatch(v) || !RegExp(r'\d').hasMatch(v)) {
+                          return 'Include at least one letter and one number';
+                        }
+                        return null;
+                      },
                     ),
                     const SizedBox(height: 18),
                     FilledButton(
@@ -2617,6 +2640,8 @@ class _SettingsTabState extends State<SettingsTab> {
                 ),
               ),
               const SizedBox(height: 24),
+              const MfaSettingsCard(),
+              const SizedBox(height: 12),
               OutlinedButton(onPressed: app.signOut, child: const Text('Sign out')),
             ],
           ),
