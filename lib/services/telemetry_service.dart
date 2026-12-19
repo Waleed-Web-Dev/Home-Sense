@@ -1,14 +1,14 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart';
 import 'package:geolocator/geolocator.dart';
-import 'package:http/http.dart' as http;
+import 'package:dio/dio.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:homesense/services/secure_token_storage.dart';
+import 'package:homesense/services/apiClient.dart';
+import 'package:homesense/services/geo_privacy.dart';
 
 /// Represents a resolved GPS fix, either freshly sampled or restored from cache.
 class GeoCoordinates {
@@ -193,8 +193,6 @@ class TelemetryService {
   //   defaultValue: 'YOUR_OPENWEATHERMAP_API_KEY',
   // );
 
-  static const String _apiBaseUrl = 'http://10.202.35.200:8000';
-
   static const String _cachedLatKey = 'cached_lat';
   static const String _cachedLonKey = 'cached_lon';
   static const String _luxFactorKey = 'lux_calibration_factor';
@@ -233,24 +231,20 @@ class TelemetryService {
         ),
       );
 
-      await _cachePosition(position.latitude, position.longitude);
-      return GeoCoordinates(
-        latitude: position.latitude,
-        longitude: position.longitude,
-        fromCache: false,
-      );
+      final lat = GeoPrivacy.truncate(position.latitude);
+      final lon = GeoPrivacy.truncate(position.longitude);
+      await _cachePosition(lat, lon);
+      return GeoCoordinates(latitude: lat, longitude: lon, fromCache: false);
     } catch (e) {
       debugPrint('TelemetryService: Live GPS error ($e); attempting fallback.');
       try {
         if (!kIsWeb) {
           final lastKnown = await Geolocator.getLastKnownPosition();
           if (lastKnown != null) {
-            await _cachePosition(lastKnown.latitude, lastKnown.longitude);
-            return GeoCoordinates(
-              latitude: lastKnown.latitude,
-              longitude: lastKnown.longitude,
-              fromCache: true,
-            );
+            final lat = GeoPrivacy.truncate(lastKnown.latitude);
+            final lon = GeoPrivacy.truncate(lastKnown.longitude);
+            await _cachePosition(lat, lon);
+            return GeoCoordinates(latitude: lat, longitude: lon, fromCache: true);
           }
         }
       } catch (_) {
@@ -267,9 +261,10 @@ class TelemetryService {
       final lat = prefs.getDouble(_cachedLatKey);
       final lon = prefs.getDouble(_cachedLonKey);
       if (lat != null && lon != null) {
+        // Older app versions cached full-precision GPS; truncate on read too.
         return GeoCoordinates(
-          latitude: lat,
-          longitude: lon,
+          latitude: GeoPrivacy.truncate(lat),
+          longitude: GeoPrivacy.truncate(lon),
           fromCache: true,
         );
       }
@@ -282,8 +277,8 @@ class TelemetryService {
   Future<void> _cachePosition(double lat, double lon) async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setDouble(_cachedLatKey, lat);
-      await prefs.setDouble(_cachedLonKey, lon);
+      await prefs.setDouble(_cachedLatKey, GeoPrivacy.truncate(lat));
+      await prefs.setDouble(_cachedLonKey, GeoPrivacy.truncate(lon));
     } catch (e) {
       debugPrint('TelemetryService: Failed caching GPS: $e');
     }
@@ -315,53 +310,30 @@ class TelemetryService {
     }
   }
 
-  Future<Map<String, String>> _authHeaders() async {
-    // final prefs = await SharedPreferences.getInstance();
-    // final token = prefs.getString('access_token') ?? prefs.getString('jwt_token');
-    final token = await SecureTokenStorage.getToken();
-    return {
-      'Accept': 'application/json',
-      if (token != null && token.isNotEmpty) 'Authorization': 'Bearer $token',
-    };
-  }
-
-  /// Calls OpenWeatherMap Current Weather API for the given coordinates.
-  /// Pass your key at build/run time via:
-  /// `flutter run --dart-define=OWM_API_KEY=your_key_here`
-  /// Calls your FastAPI `/weather/current` and `/weather/reverse-geocode` proxy endpoints.
+  /// Fetches live weather through our backend proxy (`/weather/current` and
+  /// `/weather/reverse-geocode`). It uses the app's shared Dio client, so the
+  /// JWT header and certificate pinning apply, and coordinates are truncated
+  /// to ~1 km before they leave the device.
   Future<WeatherTelemetry?> fetchLiveWeather({
     required double lat,
     required double lon,
   }) async {
-    final headers = await _authHeaders();
-    if (!headers.containsKey('Authorization')) {
-      debugPrint('TelemetryService: Missing auth token for weather proxy.');
-      return null;
-    }
-
-    final weatherUri = Uri.parse('$_apiBaseUrl/weather/current').replace(
-      queryParameters: {
-        'lat': lat.toString(),
-        'lon': lon.toString(),
-        'units': 'metric',
-      },
-    );
+    final tLat = GeoPrivacy.truncate(lat);
+    final tLon = GeoPrivacy.truncate(lon);
 
     try {
-      final results = await Future.wait([
-        http.get(weatherUri, headers: headers).timeout(const Duration(seconds: 10)),
-        _resolveCityName(lat: lat, lon: lon, headers: headers),
+      final results = await Future.wait<Object?>([
+        ApiClient().dio.get<dynamic>(
+          '/weather/current',
+          queryParameters: {'lat': tLat, 'lon': tLon, 'units': 'metric'},
+        ),
+        _resolveCityName(lat: tLat, lon: tLon),
       ]);
 
-      final res = results[0] as http.Response;
+      final res = results[0] as Response<dynamic>;
       final resolvedCity = results[1] as String?;
 
-      if (res.statusCode != 200) {
-        debugPrint('TelemetryService: Weather proxy error ${res.statusCode}: ${res.body}');
-        return null;
-      }
-
-      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      final data = Map<String, dynamic>.from(res.data as Map);
       final parsed = WeatherTelemetry.fromOpenWeatherJson(data);
 
       // Override station name with reverse-geocoded city name if available
@@ -379,39 +351,29 @@ class TelemetryService {
 
       return parsed;
     } catch (e) {
-      debugPrint('TelemetryService: Live weather error ($e)');
+      debugPrint('TelemetryService: Live weather error (${e.runtimeType})');
       return null;
     }
   }
 
-  /// Resolves administrative city name via your FastAPI `/weather/reverse-geocode` proxy.
+  /// Resolves administrative city name via the backend `/weather/reverse-geocode`.
   Future<String?> _resolveCityName({
     required double lat,
     required double lon,
-    required Map<String, String> headers,
   }) async {
-    final geoUri = Uri.parse('$_apiBaseUrl/weather/reverse-geocode').replace(
-      queryParameters: {
-        'lat': lat.toString(),
-        'lon': lon.toString(),
-        'limit': '1',
-      },
-    );
-
     try {
-      final res = await http.get(geoUri, headers: headers).timeout(const Duration(seconds: 6));
-      if (res.statusCode == 200) {
-        final list = jsonDecode(res.body) as List<dynamic>;
-        if (list.isNotEmpty) {
-          final place = list.first as Map<String, dynamic>;
-          final name = place['name']?.toString().trim();
-          if (name != null && name.isNotEmpty) {
-            return name;
-          }
-        }
+      final res = await ApiClient().dio.get<dynamic>(
+        '/weather/reverse-geocode',
+        queryParameters: {'lat': lat, 'lon': lon, 'limit': 1},
+      );
+      final list = res.data;
+      if (list is List && list.isNotEmpty) {
+        final place = list.first as Map;
+        final name = place['name']?.toString().trim();
+        if (name != null && name.isNotEmpty) return name;
       }
     } catch (e) {
-      debugPrint('TelemetryService: Reverse geocoding fallback ($e)');
+      debugPrint('TelemetryService: Reverse geocoding fallback (${e.runtimeType})');
     }
     return null;
   }
