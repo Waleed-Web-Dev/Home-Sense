@@ -95,10 +95,16 @@ class _MfaSettingsCardState extends State<MfaSettingsCard> {
   }
 
   Future<void> _refresh() async {
-    final me = await ApiClient().fetchCurrentUser();
-    if (!mounted) return;
-    setState(() => _enabled = me == null ? null : me['mfa_enabled'] == true);
+    try {
+      final me = await ApiClient().fetchCurrentUser();
+      if (!mounted) return;
+      setState(() => _enabled = me != null && me['mfa_enabled'] == true);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _enabled = false);
+    }
   }
+
 
   void _snack(String msg, {bool error = false}) {
     if (!mounted) return;
@@ -231,36 +237,78 @@ class _MfaSettingsCardState extends State<MfaSettingsCard> {
   @override
   Widget build(BuildContext context) {
     final enabled = _enabled;
-    return Card(
-      elevation: 0,
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Row(children: [
-          Icon(enabled == true ? Icons.verified_user_rounded : Icons.shield_outlined),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text('Two-step verification',
-                  style: Theme.of(context).textTheme.titleMedium),
-              const SizedBox(height: 2),
-              Text(
-                enabled == null
-                    ? 'Checking status...'
-                    : enabled
-                        ? 'On - a code from your authenticator app is required at sign-in.'
-                        : 'Off - add an authenticator app for extra account protection.',
-                style: Theme.of(context).textTheme.bodySmall,
+    return Container(
+      margin: const EdgeInsets.symmetric(vertical: 8),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: const Color(0xFFE7EAE3),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: const Color(0xFFD0D5CC)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Icon(
+                enabled == true
+                    ? Icons.verified_user_rounded
+                    : Icons.shield_outlined,
+                color: const Color(0xFF1F3A2E),
               ),
-            ]),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Two-step verification',
+                      style: TextStyle(
+                        color: Color(0xFF1A1C19),
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      enabled == null
+                          ? 'Checking status...'
+                          : enabled
+                          ? 'On - a code from your authenticator app is required at sign-in.'
+                          : 'Off - add an authenticator app for extra account protection.',
+                      style: const TextStyle(
+                        color: Color(0xFF5A6058),
+                        fontSize: 13,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
           ),
-          const SizedBox(width: 8),
-          if (enabled != null)
-            OutlinedButton(
+          if (enabled != null) ...[
+            const SizedBox(height: 12),
+            OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(
+                foregroundColor: const Color(0xFF1F3A2E),
+                side: const BorderSide(color: Color(0xFFB5BDB2)),
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+              ),
               onPressed: _busy ? null : (enabled ? _disable : _enable),
-              child: Text(enabled ? 'Turn off' : 'Turn on'),
+              icon: Icon(
+                enabled ? Icons.lock_open_rounded : Icons.security_rounded,
+                size: 18,
+              ),
+              label: Text(enabled ? 'Turn off' : 'Turn on'),
             ),
-        ]),
+          ],
+        ],
       ),
     );
   }
+
+
 }
