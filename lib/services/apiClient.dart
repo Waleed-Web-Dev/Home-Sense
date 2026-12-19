@@ -10,6 +10,17 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'secure_token_storage.dart';
 
 
+/// Thrown by [ApiClient.authenticate] when the account has MFA enabled and a
+/// second factor (authenticator code or backup code) is still required.
+class MfaRequiredException implements Exception {
+  final String mfaToken;
+  final String email;
+  MfaRequiredException(this.mfaToken, this.email);
+
+  @override
+  String toString() => 'MFA verification required';
+}
+
 class ApiClient {
   static final ApiClient _instance = ApiClient._internal();
   factory ApiClient() => _instance;
@@ -22,7 +33,7 @@ class ApiClient {
       return 'http://127.0.0.1:8000';
     }
     // Replace with your laptop's IPv4 address from ipconfig:
-    return 'http://10.202.35.200:8000';
+    return 'http://10.202.30.158:8000';
   }
 
   ApiClient._internal() {
@@ -117,64 +128,17 @@ class ApiClient {
     );
 
     final data = response.data;
+
+    // MFA-protected account: the password step succeeded, a code is still needed.
+    if (!isRegister && data is Map && data['mfa_required'] == true) {
+      throw MfaRequiredException(data['mfa_token'].toString(), email);
+    }
+
     final String? token =
     data is Map ? (data['access_token'] ?? data['token']) : null;
 
-
     if (token != null) {
-      final prefs = await SharedPreferences.getInstance();
-      //await prefs.setString('jwt_token', token);
-      await prefs.setString('user_email', email);
-
-      await SecureTokenStorage.saveToken(token);
-
-      // Hydrate onboarding & household safety state from login response (or /auth/me)
-      Map<String, dynamic>? userMap;
-      if (data is Map && data['user'] is Map) {
-        userMap = Map<String, dynamic>.from(data['user']);
-      } else if (!isRegister) {
-        userMap = await fetchCurrentUser();
-      }
-
-      if (isRegister) {
-        await prefs.setBool('has_home_location', false);
-        await prefs.setBool('onboarding_complete', false);
-      } else if (userMap != null) {
-        final double? lat = (userMap['gps_lat'] as num?)?.toDouble();
-        final double? lon = (userMap['gps_lon'] as num?)?.toDouble();
-        final String? city = userMap['city_name']?.toString();
-        final bool pets = userMap['has_pets'] == true;
-        final bool children = userMap['has_children'] == true;
-        final bool hasLoc = lat != null && lon != null;
-
-        await prefs.setBool('has_home_location', hasLoc);
-        await prefs.setBool('onboarding_complete', hasLoc);
-        await prefs.setBool('has_pets', pets);
-        await prefs.setBool('has_children', children);
-        if (lat != null) await prefs.setDouble('cached_lat', lat);
-        if (lon != null) await prefs.setDouble('cached_lon', lon);
-        if (city != null && city.isNotEmpty) {
-          await prefs.setString('cached_city', city);
-        }
-
-        final rawNotifPrefs = userMap['notification_prefs'];
-        if (rawNotifPrefs is Map) {
-          await prefs.setBool(
-            'remind_watering',
-            rawNotifPrefs['remind_watering'] != false,
-          );
-          await prefs.setBool(
-            'remind_seasonal',
-            rawNotifPrefs['remind_seasonal'] != false,
-          );
-          await prefs.setBool(
-            'remind_recovery',
-            rawNotifPrefs['remind_recovery'] != false,
-          );
-        }
-      }
-
-      return token;
+      return _finishLogin(data as Map, token.toString(), email, isRegister);
     }
 
     if (isRegister) {
@@ -187,6 +151,95 @@ class ApiClient {
     }
     return '';
   }
+
+  /// Persists the session and hydrates local state (shared by password and MFA logins).
+  Future<String> _finishLogin(
+      Map data, String token, String email, bool isRegister) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('user_email', email);
+    await SecureTokenStorage.saveToken(token);
+
+    Map<String, dynamic>? userMap;
+    if (data['user'] is Map) {
+      userMap = Map<String, dynamic>.from(data['user']);
+    } else if (!isRegister) {
+      userMap = await fetchCurrentUser();
+    }
+
+    if (isRegister) {
+      await prefs.setBool('has_home_location', false);
+      await prefs.setBool('onboarding_complete', false);
+    } else if (userMap != null) {
+      final double? lat = (userMap['gps_lat'] as num?)?.toDouble();
+      final double? lon = (userMap['gps_lon'] as num?)?.toDouble();
+      final String? city = userMap['city_name']?.toString();
+      final bool pets = userMap['has_pets'] == true;
+      final bool children = userMap['has_children'] == true;
+      final bool hasLoc = lat != null && lon != null;
+
+      await prefs.setBool('has_home_location', hasLoc);
+      await prefs.setBool('onboarding_complete', hasLoc);
+      await prefs.setBool('has_pets', pets);
+      await prefs.setBool('has_children', children);
+      if (lat != null) await prefs.setDouble('cached_lat', lat);
+      if (lon != null) await prefs.setDouble('cached_lon', lon);
+      if (city != null && city.isNotEmpty) {
+        await prefs.setString('cached_city', city);
+      }
+
+      final rawNotifPrefs = userMap['notification_prefs'];
+      if (rawNotifPrefs is Map) {
+        await prefs.setBool('remind_watering', rawNotifPrefs['remind_watering'] != false);
+        await prefs.setBool('remind_seasonal', rawNotifPrefs['remind_seasonal'] != false);
+        await prefs.setBool('remind_recovery', rawNotifPrefs['remind_recovery'] != false);
+      }
+    }
+    return token;
+  }
+
+  /// Second login step for MFA accounts: POST /auth/mfa/verify-login
+  Future<String> verifyMfaLogin({
+    required String mfaToken,
+    required String code,
+    required String email,
+  }) async {
+    final Response response = await dio.post(
+      '/auth/mfa/verify-login',
+      data: {'mfa_token': mfaToken, 'code': code.trim()},
+    );
+    final data = response.data;
+    final String? token = data is Map ? data['access_token']?.toString() : null;
+    if (token == null || token.isEmpty) return '';
+    return _finishLogin(data as Map, token, email, false);
+  }
+
+  // ---- MFA management (all require a logged-in session) ----
+
+  /// POST /auth/mfa/setup -> {secret, otpauth_uri}
+  Future<Map<String, dynamic>> mfaSetup() async {
+    final Response r = await dio.post('/auth/mfa/setup', options: await _authHeaders());
+    return Map<String, dynamic>.from(r.data);
+  }
+
+  /// POST /auth/mfa/enable -> {mfa_enabled, backup_codes}
+  Future<List<String>> mfaEnable(String code) async {
+    final Response r = await dio.post(
+      '/auth/mfa/enable',
+      data: {'code': code.trim()},
+      options: await _authHeaders(),
+    );
+    return List<String>.from(r.data['backup_codes'] ?? const []);
+  }
+
+  /// POST /auth/mfa/disable
+  Future<void> mfaDisable({required String password, required String code}) async {
+    await dio.post(
+      '/auth/mfa/disable',
+      data: {'password': password, 'code': code.trim()},
+      options: await _authHeaders(),
+    );
+  }
+
 
   Future<Map<String, dynamic>> updateOnboardingProfile({
     required double? gpsLat,
