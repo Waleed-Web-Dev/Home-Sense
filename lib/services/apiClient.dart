@@ -3,23 +3,16 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
+import 'package:dio/io.dart';
 import 'package:flutter/foundation.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:homesense/location_helper.dart';
+import 'package:homesense/services/geo_privacy.dart';
+import 'package:homesense/services/photo_privacy.dart';
+import 'package:homesense/services/pinned_ca.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'secure_token_storage.dart';
 
-
-/// Thrown by [ApiClient.authenticate] when the account has MFA enabled and a
-/// second factor (authenticator code or backup code) is still required.
-class MfaRequiredException implements Exception {
-  final String mfaToken;
-  final String email;
-  MfaRequiredException(this.mfaToken, this.email);
-
-  @override
-  String toString() => 'MFA verification required';
-}
 
 class ApiClient {
   static final ApiClient _instance = ApiClient._internal();
@@ -28,12 +21,19 @@ class ApiClient {
   late final Dio dio;
   static final RegExp _mongoIdRegex = RegExp(r'^[a-fA-F0-9]{24}$');
 
+  /// Optional build-time override (not a secret), e.g.
+  /// `flutter run --dart-define=API_BASE_URL=https://api.homesense.local`
+  static const String _baseUrlOverride = String.fromEnvironment('API_BASE_URL');
+
+  static bool get _usesHttps => baseUrl.startsWith('https://');
+
   static String get baseUrl {
+    if (_baseUrlOverride.isNotEmpty) return _baseUrlOverride;
     if (kIsWeb || defaultTargetPlatform == TargetPlatform.windows) {
       return 'http://127.0.0.1:8000';
     }
     // Replace with your laptop's IPv4 address from ipconfig:
-    return 'http://10.202.30.158:8000';
+    return 'http://10.202.35.200:8000';
   }
 
   ApiClient._internal() {
@@ -45,6 +45,19 @@ class ApiClient {
         headers: {'Accept': 'application/json'},
       ),
     );
+
+    // Certificate pinning: when talking HTTPS, trust ONLY our Root CA (system
+    // CAs are ignored), so a valid-looking cert from any other CA is rejected.
+    // We pin the Root CA rather than the leaf so the 90-day server-cert
+    // rotation keeps working. Not applied to plain-http local dev or web.
+    if (!kIsWeb && _usesHttps) {
+      final caBytes = utf8.encode(kPinnedRootCaPem);
+      dio.httpClientAdapter = IOHttpClientAdapter(createHttpClient: () {
+        final ctx = SecurityContext(withTrustedRoots: false);
+        ctx.setTrustedCertificatesBytes(caBytes); // throws if the PEM is invalid
+        return HttpClient(context: ctx);
+      });
+    }
 
     dio.interceptors.add(
       InterceptorsWrapper(
@@ -128,17 +141,64 @@ class ApiClient {
     );
 
     final data = response.data;
-
-    // MFA-protected account: the password step succeeded, a code is still needed.
-    if (!isRegister && data is Map && data['mfa_required'] == true) {
-      throw MfaRequiredException(data['mfa_token'].toString(), email);
-    }
-
     final String? token =
     data is Map ? (data['access_token'] ?? data['token']) : null;
 
+
     if (token != null) {
-      return _finishLogin(data as Map, token.toString(), email, isRegister);
+      final prefs = await SharedPreferences.getInstance();
+      //await prefs.setString('jwt_token', token);
+      await prefs.setString('user_email', email);
+
+      await SecureTokenStorage.saveToken(token);
+
+      // Hydrate onboarding & household safety state from login response (or /auth/me)
+      Map<String, dynamic>? userMap;
+      if (data is Map && data['user'] is Map) {
+        userMap = Map<String, dynamic>.from(data['user']);
+      } else if (!isRegister) {
+        userMap = await fetchCurrentUser();
+      }
+
+      if (isRegister) {
+        await prefs.setBool('has_home_location', false);
+        await prefs.setBool('onboarding_complete', false);
+      } else if (userMap != null) {
+        final double? lat = (userMap['gps_lat'] as num?)?.toDouble();
+        final double? lon = (userMap['gps_lon'] as num?)?.toDouble();
+        final String? city = userMap['city_name']?.toString();
+        final bool pets = userMap['has_pets'] == true;
+        final bool children = userMap['has_children'] == true;
+        final bool hasLoc = lat != null && lon != null;
+
+        await prefs.setBool('has_home_location', hasLoc);
+        await prefs.setBool('onboarding_complete', hasLoc);
+        await prefs.setBool('has_pets', pets);
+        await prefs.setBool('has_children', children);
+        if (lat != null) await prefs.setDouble('cached_lat', lat);
+        if (lon != null) await prefs.setDouble('cached_lon', lon);
+        if (city != null && city.isNotEmpty) {
+          await prefs.setString('cached_city', city);
+        }
+
+        final rawNotifPrefs = userMap['notification_prefs'];
+        if (rawNotifPrefs is Map) {
+          await prefs.setBool(
+            'remind_watering',
+            rawNotifPrefs['remind_watering'] != false,
+          );
+          await prefs.setBool(
+            'remind_seasonal',
+            rawNotifPrefs['remind_seasonal'] != false,
+          );
+          await prefs.setBool(
+            'remind_recovery',
+            rawNotifPrefs['remind_recovery'] != false,
+          );
+        }
+      }
+
+      return token;
     }
 
     if (isRegister) {
@@ -152,95 +212,6 @@ class ApiClient {
     return '';
   }
 
-  /// Persists the session and hydrates local state (shared by password and MFA logins).
-  Future<String> _finishLogin(
-      Map data, String token, String email, bool isRegister) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('user_email', email);
-    await SecureTokenStorage.saveToken(token);
-
-    Map<String, dynamic>? userMap;
-    if (data['user'] is Map) {
-      userMap = Map<String, dynamic>.from(data['user']);
-    } else if (!isRegister) {
-      userMap = await fetchCurrentUser();
-    }
-
-    if (isRegister) {
-      await prefs.setBool('has_home_location', false);
-      await prefs.setBool('onboarding_complete', false);
-    } else if (userMap != null) {
-      final double? lat = (userMap['gps_lat'] as num?)?.toDouble();
-      final double? lon = (userMap['gps_lon'] as num?)?.toDouble();
-      final String? city = userMap['city_name']?.toString();
-      final bool pets = userMap['has_pets'] == true;
-      final bool children = userMap['has_children'] == true;
-      final bool hasLoc = lat != null && lon != null;
-
-      await prefs.setBool('has_home_location', hasLoc);
-      await prefs.setBool('onboarding_complete', hasLoc);
-      await prefs.setBool('has_pets', pets);
-      await prefs.setBool('has_children', children);
-      if (lat != null) await prefs.setDouble('cached_lat', lat);
-      if (lon != null) await prefs.setDouble('cached_lon', lon);
-      if (city != null && city.isNotEmpty) {
-        await prefs.setString('cached_city', city);
-      }
-
-      final rawNotifPrefs = userMap['notification_prefs'];
-      if (rawNotifPrefs is Map) {
-        await prefs.setBool('remind_watering', rawNotifPrefs['remind_watering'] != false);
-        await prefs.setBool('remind_seasonal', rawNotifPrefs['remind_seasonal'] != false);
-        await prefs.setBool('remind_recovery', rawNotifPrefs['remind_recovery'] != false);
-      }
-    }
-    return token;
-  }
-
-  /// Second login step for MFA accounts: POST /auth/mfa/verify-login
-  Future<String> verifyMfaLogin({
-    required String mfaToken,
-    required String code,
-    required String email,
-  }) async {
-    final Response response = await dio.post(
-      '/auth/mfa/verify-login',
-      data: {'mfa_token': mfaToken, 'code': code.trim()},
-    );
-    final data = response.data;
-    final String? token = data is Map ? data['access_token']?.toString() : null;
-    if (token == null || token.isEmpty) return '';
-    return _finishLogin(data as Map, token, email, false);
-  }
-
-  // ---- MFA management (all require a logged-in session) ----
-
-  /// POST /auth/mfa/setup -> {secret, otpauth_uri}
-  Future<Map<String, dynamic>> mfaSetup() async {
-    final Response r = await dio.post('/auth/mfa/setup', options: await _authHeaders());
-    return Map<String, dynamic>.from(r.data);
-  }
-
-  /// POST /auth/mfa/enable -> {mfa_enabled, backup_codes}
-  Future<List<String>> mfaEnable(String code) async {
-    final Response r = await dio.post(
-      '/auth/mfa/enable',
-      data: {'code': code.trim()},
-      options: await _authHeaders(),
-    );
-    return List<String>.from(r.data['backup_codes'] ?? const []);
-  }
-
-  /// POST /auth/mfa/disable
-  Future<void> mfaDisable({required String password, required String code}) async {
-    await dio.post(
-      '/auth/mfa/disable',
-      data: {'password': password, 'code': code.trim()},
-      options: await _authHeaders(),
-    );
-  }
-
-
   Future<Map<String, dynamic>> updateOnboardingProfile({
     required double? gpsLat,
     required double? gpsLon,
@@ -249,6 +220,10 @@ class ApiClient {
     required bool hasChildren,
     Map<String, bool>? notificationPrefs,
   }) async {
+    // Privacy: only ~1 km precision ever leaves the device.
+    gpsLat = GeoPrivacy.truncateNullable(gpsLat);
+    gpsLon = GeoPrivacy.truncateNullable(gpsLon);
+
     final Map<String, dynamic> payload = {
       'gps_lat': gpsLat,
       'gps_lon': gpsLon,
@@ -323,21 +298,27 @@ class ApiClient {
 
   /// Matches @router.post("/upload-identify")
   Future<Map<String, dynamic>> uploadPlantImage(String filePath) async {
-    final formData = FormData.fromMap({
-      'file': await MultipartFile.fromFile(
-        filePath,
-        filename: 'plant_scan.jpg',
-        contentType: DioMediaType('image', 'jpeg'), // Required for FastAPI image/* check
-      ),
-    });
+    // Privacy: strip metadata + blur background on-device BEFORE upload.
+    final safePath = await PhotoPrivacy.prepareForUpload(filePath);
+    try {
+      final formData = FormData.fromMap({
+        'file': await MultipartFile.fromFile(
+          safePath,
+          filename: 'plant_scan.jpg',
+          contentType: DioMediaType('image', 'jpeg'), // Required for FastAPI image/* check
+        ),
+      });
 
-    final Response response = await dio.post(
-      '/plants/upload-identify', // Adjust prefix if your router has a different prefix
-      data: formData,
-      options: await _authHeaders(),
-    );
+      final Response response = await dio.post(
+        '/plants/upload-identify',
+        data: formData,
+        options: await _authHeaders(),
+      );
 
-    return Map<String, dynamic>.from(response.data);
+      return Map<String, dynamic>.from(response.data);
+    } finally {
+      try { await File(safePath).delete(); } catch (_) {}
+    }
   }
 
 
@@ -361,8 +342,8 @@ class ApiClient {
     if (!hasHomeLocation) {
       final pos = await LocationHelper.getCurrentLocation();
       if (pos != null) {
-        lat = pos.latitude;
-        lon = pos.longitude;
+        lat = GeoPrivacy.truncate(pos.latitude);
+        lon = GeoPrivacy.truncate(pos.longitude);
       }
     }
 
@@ -421,22 +402,28 @@ class ApiClient {
     required String filePath,
     required String plantId,
   }) async {
-    final formData = FormData.fromMap({
-      'plant_id': plantId,
-      'file': await MultipartFile.fromFile(
-        filePath,
-        filename: 'plant_checkup.jpg',
-        contentType: DioMediaType('image', 'jpeg'),
-      ),
-    });
+    // Privacy: strip metadata + blur background on-device BEFORE upload.
+    final safePath = await PhotoPrivacy.prepareForUpload(filePath);
+    try {
+      final formData = FormData.fromMap({
+        'plant_id': plantId,
+        'file': await MultipartFile.fromFile(
+          safePath,
+          filename: 'plant_checkup.jpg',
+          contentType: DioMediaType('image', 'jpeg'),
+        ),
+      });
 
-    final Response response = await dio.post(
-      '/plants/diagnose', // Adjust prefix if your router uses a different prefix
-      data: formData,
-      options: await _authHeaders(),
-    );
+      final Response response = await dio.post(
+        '/plants/diagnose',
+        data: formData,
+        options: await _authHeaders(),
+      );
 
-    return Map<String, dynamic>.from(response.data);
+      return Map<String, dynamic>.from(response.data);
+    } finally {
+      try { await File(safePath).delete(); } catch (_) {}
+    }
   }
 
 
