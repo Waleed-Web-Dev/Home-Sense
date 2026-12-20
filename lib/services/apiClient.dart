@@ -43,7 +43,7 @@ class ApiClient {
       return 'http://127.0.0.1:8000';
     }
     // Replace with your laptop's IPv4 address from ipconfig:
-    return 'http://10.202.35.200:8000';
+    return 'http://127.0.0.1:8000';
   }
 
   ApiClient._internal() {
